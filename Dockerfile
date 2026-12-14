@@ -74,7 +74,7 @@ RUN /opt/conda/bin/python -m venv --system-site-packages /opt/venv-sharp \
 
 # Build-time import & metadata sanity check for BOTH venvs
 RUN /opt/venv-v2/bin/python -c "import sys, importlib.metadata; sys.path[:0]=['/app/vendor/GeoCalib','/app/vendor/Depth-Anything-3/src']; import torch, torchvision, cv2, kornia, timm, transformers; from transformers import Sam2Model, Sam2Processor; from geocalib import GeoCalib; from depth_anything_3.cfg import load_config; print('venv-v2 OK:', torch.__version__, importlib.metadata.version('torch'), transformers.__version__)" \
-    && /opt/venv-sharp/bin/python -c "import sys, importlib.metadata; sys.path.insert(0,'/app/vendor/Difix3D/src'); import torch, diffusers, transformers, peft, sharp; import diffusers.loaders; diffusers.loaders.FromOriginalVAEMixin = getattr(diffusers.loaders, 'FromOriginalVAEMixin', diffusers.loaders.FromOriginalModelMixin); from pipeline_difix import DifixPipeline; from sharp.cli.predict import predict_image; print('venv-sharp OK:', torch.__version__, importlib.metadata.version('torch'), diffusers.__version__, transformers.__version__)"
+    && /opt/venv-sharp/bin/python -c "import sys, importlib.metadata; sys.path.insert(0,'/app/vendor/Difix3D/src'); import torch, diffusers, transformers, peft, sharp; from pipeline_difix import DifixPipeline; from sharp.cli.predict import predict_image; print('venv-sharp OK:', torch.__version__, importlib.metadata.version('torch'), diffusers.__version__, transformers.__version__)"
 
 # 5. Copy worker code
 COPY algorithms/ /app/algorithms/
