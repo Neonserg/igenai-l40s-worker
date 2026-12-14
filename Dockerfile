@@ -39,11 +39,11 @@ RUN mkdir -p /app/vendor \
     && git clone --depth 1 https://github.com/nv-tlabs/Difix3D.git /app/vendor/Difix3D \
     && rm -rf /app/vendor/*/.git
 
-# 3. Venv 1 (/opt/venv-v2): v2 Scene (SAM 2.1 requires modern transformers >= 4.56 / 5.x)
+# 3. Venv 1 (/opt/venv-v2): v2 Scene (pinned to exact tested versions from bench/.venv compatible with PyTorch 2.6)
 RUN uv venv /opt/venv-v2 --system-site-packages --python /opt/conda/bin/python \
     && uv pip install --python /opt/venv-v2/bin/python \
-        "transformers>=4.56.0" \
-        "huggingface-hub>=0.30.0" \
+        "transformers==5.27.1" \
+        "huggingface-hub==2.7.0" \
         "safetensors>=0.4.5" \
         "opencv-python-headless>=4.10.0" \
         "scipy>=1.13.0" \
@@ -79,9 +79,9 @@ RUN uv venv /opt/venv-sharp --system-site-packages --python /opt/conda/bin/pytho
     && uv pip install --python /opt/venv-sharp/bin/python --no-deps /app/vendor/ml-sharp \
     && rm -rf /opt/venv-sharp/lib/python*/site-packages/torch /opt/venv-sharp/lib/python*/site-packages/torchvision
 
-# Quick build-time import sanity check for both venvs
-RUN /opt/venv-v2/bin/python -c "import torch, torchvision, cv2, kornia, timm, transformers; from transformers import Sam2Model, Sam2Processor; print('venv-v2 OK:', torch.__version__, transformers.__version__)" \
-    && /opt/venv-sharp/bin/python -c "import torch, diffusers, transformers, peft, sharp; print('venv-sharp OK:', torch.__version__, diffusers.__version__, transformers.__version__)"
+# Quick build-time import sanity check for both venvs (including GeoCalib, DA3, SAM 2.1, SHARP, Difix3D)
+RUN /opt/venv-v2/bin/python -c "import sys; sys.path[:0]=['/app/vendor/GeoCalib','/app/vendor/Depth-Anything-3/src']; import torch, torchvision, cv2, kornia, timm, transformers; from transformers import Sam2Model, Sam2Processor; from geocalib import GeoCalib; from depth_anything_3.cfg import load_config; print('venv-v2 OK:', torch.__version__, transformers.__version__)" \
+    && /opt/venv-sharp/bin/python -c "import sys; sys.path.insert(0,'/app/vendor/Difix3D/src'); import torch, diffusers, transformers, peft, sharp; import diffusers.loaders; diffusers.loaders.FromOriginalVAEMixin = getattr(diffusers.loaders, 'FromOriginalVAEMixin', diffusers.loaders.FromOriginalModelMixin); from pipeline_difix import DifixPipeline; from sharp.cli.predict import predict_image; print('venv-sharp OK:', torch.__version__, diffusers.__version__, transformers.__version__)"
 
 # 5. Copy worker code
 COPY algorithms/ /app/algorithms/

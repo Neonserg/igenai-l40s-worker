@@ -68,34 +68,52 @@ def cmd_deploy(args, env):
     key = env["RUNPOD_API_KEY"]
     state = load_state()
 
-    # 1. Create or reuse Network Volume
+    # 1. Create or reuse Global Volume (multi-DC L40S) or regional Network Volume
     vol_id = state.get("volume_id")
+    vol_kind = state.get("volume_kind", "global" if args.global_volume else "network")
     if vol_id:
-        st, v = api("GET", f"/v2/network-volumes/{vol_id}", key=key)
+        ep_check = f"/v2/global-volumes/{vol_id}" if vol_kind == "global" else f"/v2/network-volumes/{vol_id}"
+        st, v = api("GET", ep_check, key=key)
         if st != 200:
             vol_id = None
 
     if not vol_id and not args.no_volume:
-        dcs = [args.dc] + [d for d in ["EU-RO-1", "EU-SE-1", "US-TX-3", "US-IL-1", "US-KS-2"] if d != args.dc]
-        for dc in dcs:
-            print(f"[deploy] Creating {args.vol_gb}GB Network Volume in {dc}...", flush=True)
-            st, res = api("POST", "/v2/network-volumes", {
-                "name": args.vol_name,
-                "size": args.vol_gb,
-                "dataCenter": dc,
-            }, key=key)
+        if args.global_volume:
+            print(f"[deploy] Creating Global Volume '{args.vol_name}' (multi-region, mounted at /runpod-volume)...", flush=True)
+            st, res = api("POST", "/v2/global-volumes", {"name": args.vol_name}, key=key)
             if st in (200, 201):
                 vol_id = res["id"]
+                vol_kind = "global"
                 state["volume_id"] = vol_id
-                state["volume_dc"] = dc
-                state["volume_gb"] = args.vol_gb
+                state["volume_kind"] = "global"
                 save_state(state)
-                print(f"[deploy] Created Network Volume: {vol_id} ({dc}, {args.vol_gb} GB)", flush=True)
-                break
+                print(f"[deploy] Created Global Volume: {vol_id}", flush=True)
             else:
-                print(f"[deploy] DC {dc} failed ({st}): {res}", flush=True)
+                print(f"[deploy] Global Volume failed ({st}): {res} -> falling back to regional Network Volume", flush=True)
+
         if not vol_id:
-            raise RuntimeError("Could not create Network Volume in any candidate datacenter")
+            dcs = [args.dc] + [d for d in ["EU-RO-1", "EU-SE-1", "US-TX-3", "US-IL-1", "US-KS-2"] if d != args.dc]
+            for dc in dcs:
+                print(f"[deploy] Creating {args.vol_gb}GB Network Volume in {dc}...", flush=True)
+                st, res = api("POST", "/v2/network-volumes", {
+                    "name": args.vol_name,
+                    "size": args.vol_gb,
+                    "dataCenter": dc,
+                }, key=key)
+                if st in (200, 201):
+                    vol_id = res["id"]
+                    vol_kind = "network"
+                    state["volume_id"] = vol_id
+                    state["volume_kind"] = "network"
+                    state["volume_dc"] = dc
+                    state["volume_gb"] = args.vol_gb
+                    save_state(state)
+                    print(f"[deploy] Created Network Volume: {vol_id} ({dc}, {args.vol_gb} GB)", flush=True)
+                    break
+                else:
+                    print(f"[deploy] DC {dc} failed ({st}): {res}", flush=True)
+        if not vol_id:
+            raise RuntimeError("Could not create Global or Network Volume")
 
     # 2. Create or update Serverless Endpoint on L40S
     ep_env = {}
@@ -130,7 +148,7 @@ def cmd_deploy(args, env):
     if ep_env:
         payload["env"] = ep_env
     if vol_id:
-        payload["mounts"] = {"network": [{"volumeId": vol_id}]}
+        payload["mounts"] = {vol_kind: [{"volumeId": vol_id}]}
 
     ep_id = state.get("endpoint_id")
     if ep_id:
@@ -206,10 +224,13 @@ def cmd_cleanup(args, env):
         print(f"[cleanup] Delete endpoint {ep_id} -> {st} {res}")
         state.pop("endpoint_id", None)
     vol_id = state.get("volume_id")
+    vol_kind = state.get("volume_kind", "network")
     if vol_id and not args.keep_volume:
-        st, res = api("DELETE", f"/v2/network-volumes/{vol_id}", key=key)
-        print(f"[cleanup] Delete volume {vol_id} -> {st} {res}")
+        del_path = f"/v2/global-volumes/{vol_id}" if vol_kind == "global" else f"/v2/network-volumes/{vol_id}"
+        st, res = api("DELETE", del_path, key=key)
+        print(f"[cleanup] Delete {vol_kind} volume {vol_id} -> {st} {res}")
         state.pop("volume_id", None)
+        state.pop("volume_kind", None)
     save_state(state)
 
 
@@ -227,6 +248,8 @@ def main():
     d.add_argument("--max-workers", type=int, default=1)
     d.add_argument("--idle-timeout", type=int, default=120)
     d.add_argument("--no-volume", action="store_true")
+    d.add_argument("--global-volume", action="store_true", default=True)
+    d.add_argument("--regional-volume", dest="global_volume", action="store_false")
     d.add_argument("--allow-any-ada48", action="store_true")
 
     sub.add_parser("status")
