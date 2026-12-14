@@ -1,0 +1,8 @@
+__pycache__/
+*.pyc
+.env*
+.runpod_state.json
+benchmark_results/
+*.ply
+*.jpg
+*.png
