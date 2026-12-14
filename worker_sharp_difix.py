@@ -21,6 +21,7 @@ sys.path.insert(0, "/app/vendor/Difix3D/src")
 
 import numpy as np
 import torch
+import torch.nn.functional as F
 from PIL import Image
 
 import diffusers.loaders
@@ -28,10 +29,36 @@ if not hasattr(diffusers.loaders, "FromOriginalVAEMixin"):
     diffusers.loaders.FromOriginalVAEMixin = diffusers.loaders.FromOriginalModelMixin
 
 from pipeline_difix import DifixPipeline
-from sharp.cli.predict import DEFAULT_MODEL_URL, predict_image
 from sharp.models import PredictorParams, create_predictor
 from sharp.utils import io as sharp_io
-from sharp.utils.gaussians import save_ply
+from sharp.utils.gaussians import save_ply, unproject_gaussians
+
+DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
+
+
+@torch.no_grad()
+def predict_image(predictor, image: np.ndarray, f_px: float, device: torch.device):
+    """Predict metric 3D Gaussians from an RGB image (without importing sharp.cli.render / gsplat)."""
+    internal_shape = (1536, 1536)
+    image_pt = torch.from_numpy(image.copy()).float().to(device).permute(2, 0, 1) / 255.0
+    _, height, width = image_pt.shape
+    disparity_factor = torch.tensor([f_px / width], device=device, dtype=torch.float32)
+    image_resized_pt = F.interpolate(
+        image_pt[None],
+        size=(internal_shape[1], internal_shape[0]),
+        mode="bilinear",
+        align_corners=True,
+    )
+    gaussians_ndc = predictor(image_resized_pt, disparity_factor)
+    intrinsics = torch.tensor(
+        [[f_px, 0, width / 2, 0], [0, f_px, height / 2, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+        dtype=torch.float32,
+        device=device,
+    )
+    intrinsics_resized = intrinsics.clone()
+    intrinsics_resized[0] *= internal_shape[0] / width
+    intrinsics_resized[1] *= internal_shape[1] / height
+    return unproject_gaussians(gaussians_ndc, torch.eye(4, device=device), intrinsics_resized, internal_shape)
 
 PORT = int(os.environ.get("SHARP_PORT", "8002"))
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
