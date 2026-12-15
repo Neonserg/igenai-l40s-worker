@@ -164,6 +164,35 @@ def handler(job):
         return res
 
     if action == "video_3dgs":
+        ret_fmt = str(inp.get("return_format", "splat")).lower()
+        if ret_fmt == "spz":
+            export_id = uuid.uuid4().hex
+            exports_dir = VOLUME_ROOT / "exports"
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            out_spz_path = exports_dir / f"{export_id}.spz"
+            fwd_inp = dict(inp)
+            fwd_inp["out_export_path"] = str(out_spz_path)
+            res = forward_json(V2_URL, "/video_3dgs", fwd_inp, timeout=600)
+            res["action"] = "video_3dgs"
+            res["gpu"] = gpu_info()
+            if not res.get("ok") or not out_spz_path.exists():
+                return res
+            spz_bytes = out_spz_path.stat().st_size
+            chunk_bytes = int(inp.get("chunk_bytes", 10_000_000))
+            res["spz_bytes"] = spz_bytes
+            if spz_bytes <= 13_000_000:
+                res["spz_b64"] = base64.b64encode(out_spz_path.read_bytes()).decode("ascii")
+                out_spz_path.unlink(missing_ok=True)
+            else:
+                num_chunks = (spz_bytes + chunk_bytes - 1) // chunk_bytes
+                with out_spz_path.open("rb") as f:
+                    c0 = f.read(chunk_bytes)
+                res["export_id"] = export_id
+                res["export_ext"] = "spz"
+                res["chunk_bytes"] = chunk_bytes
+                res["num_chunks"] = num_chunks
+                res["chunk_0_b64"] = base64.b64encode(c0).decode("ascii")
+            return res
         res = forward_json(V2_URL, "/video_3dgs", inp, timeout=600)
         res["action"] = "video_3dgs"
         res["gpu"] = gpu_info()

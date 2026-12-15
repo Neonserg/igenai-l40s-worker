@@ -96,11 +96,16 @@ RUN git clone --depth 1 https://github.com/InternRobotics/AnySplat.git /app/vend
         "hydra-core>=1.3.2" \
         "lpips>=0.1.4"
 
+# 4c. Add VGGT-1B (facebookresearch/vggt) + pycolmap (360° loop-closing BA) as cached layer
+RUN git clone --depth 1 https://github.com/facebookresearch/vggt.git /app/vendor/vggt \
+    && rm -rf /app/vendor/vggt/.git \
+    && /opt/venv-v2/bin/pip install --no-cache-dir "pycolmap>=3.10.0"
+
 # 5. Copy worker code
 COPY algorithms/ /app/algorithms/
 COPY worker_v2.py worker_sharp_difix.py handler.py /app/
 
-# Verify AnySplat imports cleanly at build time
-RUN /opt/venv-v2/bin/python -c "import sys; sys.path.insert(0,'/app/algorithms'); import anysplat_pipeline as asp; asp._install_shims(); sys.path.insert(0,'/app/vendor/AnySplat'); from src.model.model.anysplat import AnySplat; from src.utils.image import process_image; print('AnySplat import OK!')"
+# Verify AnySplat, VGGT, and pycolmap import cleanly at build time
+RUN /opt/venv-v2/bin/python -c "import sys; sys.path.insert(0,'/app/algorithms'); import anysplat_pipeline as asp; asp._install_shims(); sys.path.insert(0,'/app/vendor/AnySplat'); from src.model.model.anysplat import AnySplat; from src.utils.image import process_image; sys.path.insert(0,'/app/vendor/vggt'); from vggt.models.vggt import VGGT; import pycolmap; print('AnySplat + VGGT + pycolmap OK!', pycolmap.__version__)"
 
 CMD ["/opt/conda/bin/python", "-u", "/app/handler.py"]

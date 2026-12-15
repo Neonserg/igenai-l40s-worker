@@ -165,6 +165,9 @@ class Handler(BaseHTTPRequestHandler):
                 difix_in_loop = bool(body.get("difix_in_loop", is_enh))
                 difix_num_views = int(body.get("difix_num_views", 8))
                 prune_floaters = bool(body.get("prune_floaters", is_enh))
+                pose_backend = str(body.get("pose_backend", "da3")).lower()
+                splat_mode = str(body.get("splat_mode", "3dgs")).lower()
+                out_export_path = body.get("out_export_path")
 
                 with LOCK:
                     t_req = time.perf_counter()
@@ -213,6 +216,9 @@ class Handler(BaseHTTPRequestHandler):
                             difix_in_loop=difix_in_loop,
                             difix_num_views=difix_num_views,
                             prune_floaters=prune_floaters,
+                            pose_backend=pose_backend,
+                            splat_mode=splat_mode,
+                            export_spz=(return_format == "spz"),
                         )
 
                         peak_vram_gb = (
@@ -241,6 +247,19 @@ class Handler(BaseHTTPRequestHandler):
                             )
                             with urllib.request.urlopen(req, timeout=120) as uresp:
                                 resp["upload_status"] = uresp.status
+                        elif return_format == "spz" and res.get("spz_path"):
+                            spz_file = Path(res["spz_path"])
+                            if out_export_path:
+                                import shutil as _shutil
+                                dst = Path(out_export_path)
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                _shutil.copyfile(spz_file, dst)
+                                resp["spz_bytes"] = dst.stat().st_size
+                                resp["export_path"] = str(dst)
+                            else:
+                                raw = spz_file.read_bytes()
+                                resp["spz_bytes"] = len(raw)
+                                resp["spz_b64"] = base64.b64encode(raw).decode("ascii")
                         elif return_format == "splat" and res.get("splat_path"):
                             raw = Path(res["splat_path"]).read_bytes()
                             gz = gzip.compress(raw, compresslevel=6)

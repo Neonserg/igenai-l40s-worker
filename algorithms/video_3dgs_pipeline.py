@@ -418,10 +418,14 @@ def train_gsplat_3dgs(
     difix_url: str = "http://127.0.0.1:8002/difix",
     difix_num_views: int = 8,
     prune_floaters: bool = False,            # post-training floater/needle pruning
+    splat_mode: str = "3dgs",                # "3dgs" | "2dgs"
+    out_spz: Path | None = None,
 ) -> dict[str, Any]:
-    """Optimize high-res 3DGS using official gsplat CUDA rasterizer."""
-    from gsplat import DefaultStrategy, rasterization
+    """Optimize high-res 3DGS or 2DGS using official gsplat CUDA rasterizer."""
+    from gsplat import DefaultStrategy, rasterization, rasterization_2dgs
     from gsplat.strategy import MCMCStrategy
+
+    use_2dgs = (splat_mode.lower() == "2dgs")
 
     device = torch.device("cuda")
     n_views = len(frame_paths)
@@ -550,15 +554,16 @@ def train_gsplat_3dgs(
     else:
         strategy = DefaultStrategy(
             prune_opa=0.006,
-            grow_grad2d=0.00045,
+            grow_grad2d=0.00025 if use_2dgs else 0.00045,
             grow_scale3d=0.01,
             prune_scale3d=0.50,
             refine_start_iter=250,
             refine_stop_iter=refine_stop,
-            refine_every=120,
+            refine_every=100 if use_2dgs else 120,
             reset_every=1200,
             pause_refine_after_reset=n_views * 2,
-            absgrad=True,
+            absgrad=(not use_2dgs),
+            key_for_gradient="gradient_2dgs" if use_2dgs else "means2d",
             verbose=False,
         )
         strategy.check_sanity(params, optimizers)
@@ -699,22 +704,41 @@ def train_gsplat_3dgs(
 
         colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
         r_mode = "RGB+ED" if (cur_depth_gt is not None) else "RGB"
-        renders, alphas, info = rasterization(
-            means=params["means"],
-            quats=F.normalize(params["quats"], dim=-1),
-            scales=torch.exp(params["scales"].clamp(max=2.0)),
-            opacities=torch.sigmoid(params["opacities"]),
-            colors=colors,
-            viewmats=vm,
-            Ks=cur_K,
-            width=cur_W,
-            height=cur_H,
-            sh_degree=active_sh,
-            absgrad=(not use_mcmc),
-            packed=False,
-            rasterize_mode="antialiased",
-            render_mode=r_mode,
-        )
+        render_normals = surf_normals = render_distort = None
+        if use_2dgs:
+            renders, alphas, render_normals, surf_normals, render_distort, _, info = rasterization_2dgs(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"].clamp(max=2.0)),
+                opacities=torch.sigmoid(params["opacities"]),
+                colors=colors,
+                viewmats=vm,
+                Ks=cur_K,
+                width=cur_W,
+                height=cur_H,
+                sh_degree=active_sh,
+                absgrad=False,
+                packed=False,
+                distloss=(step >= 300),
+                render_mode=r_mode,
+            )
+        else:
+            renders, alphas, info = rasterization(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"].clamp(max=2.0)),
+                opacities=torch.sigmoid(params["opacities"]),
+                colors=colors,
+                viewmats=vm,
+                Ks=cur_K,
+                width=cur_W,
+                height=cur_H,
+                sh_degree=active_sh,
+                absgrad=(not use_mcmc),
+                packed=False,
+                rasterize_mode="antialiased",
+                render_mode=r_mode,
+            )
 
         allow_densify = (not is_difix_step) and (use_mcmc or len(params["means"]) < max_gaussians)
         if allow_densify:
@@ -776,6 +800,17 @@ def train_gsplat_3dgs(
             if exposure_opt and cam_idx > 0:
                 loss = loss + 0.02 * ((exp_gain - 1.0) ** 2 + exp_bias ** 2).mean()
 
+            # 2DGS surface normal consistency & depth distortion regularization
+            if use_2dgs and step >= 300 and render_normals is not None and surf_normals is not None:
+                rn = render_normals[0]  # [H, W, 3]
+                sn = surf_normals[0]    # [H, W, 3]
+                cos_sim = (rn * sn).sum(dim=-1)
+                a_mask = alphas[0, ..., 0].detach().clamp(0.0, 1.0)
+                normal_loss = ((1.0 - cos_sim) * a_mask).mean()
+                loss = loss + 0.04 * normal_loss
+                if render_distort is not None:
+                    loss = loss + 0.01 * render_distort.mean()
+
         loss.backward()
 
         for opt in optimizers.values():
@@ -817,20 +852,36 @@ def train_gsplat_3dgs(
                 delta[:, :3, :3] = dR
                 delta[:, :3, 3] = dt
                 vm = delta @ vm
-            r, _, _ = rasterization(
-                means=params["means"],
-                quats=F.normalize(params["quats"], dim=-1),
-                scales=torch.exp(params["scales"].clamp(max=2.0)),
-                opacities=torch.sigmoid(params["opacities"]),
-                colors=colors,
-                viewmats=vm,
-                Ks=Ks[i : i + 1],
-                width=W,
-                height=H,
-                sh_degree=sh_degree,
-                packed=False,
-                render_mode="RGB",
-            )
+            if use_2dgs:
+                r, _, _, _, _, _, _ = rasterization_2dgs(
+                    means=params["means"],
+                    quats=F.normalize(params["quats"], dim=-1),
+                    scales=torch.exp(params["scales"].clamp(max=2.0)),
+                    opacities=torch.sigmoid(params["opacities"]),
+                    colors=colors,
+                    viewmats=vm,
+                    Ks=Ks[i : i + 1],
+                    width=W,
+                    height=H,
+                    sh_degree=sh_degree,
+                    packed=False,
+                    render_mode="RGB",
+                )
+            else:
+                r, _, _ = rasterization(
+                    means=params["means"],
+                    quats=F.normalize(params["quats"], dim=-1),
+                    scales=torch.exp(params["scales"].clamp(max=2.0)),
+                    opacities=torch.sigmoid(params["opacities"]),
+                    colors=colors,
+                    viewmats=vm,
+                    Ks=Ks[i : i + 1],
+                    width=W,
+                    height=H,
+                    sh_degree=sh_degree,
+                    packed=False,
+                    render_mode="RGB",
+                )
             mse = F.mse_loss(r[0].clamp(0.0, 1.0), gt_stack[i]).item()
             psnrs.append(-10.0 * math.log10(max(mse, 1e-10)))
 
@@ -857,9 +908,14 @@ def train_gsplat_3dgs(
             keep = opa > 0.005
             pruned_count = int((~keep).sum().item())
 
+        sc_export_log = params["scales"][keep].clone()
+        if use_2dgs:
+            # 2DGS uses 2 tangent scales; flatten 3rd axis so SparkJS renders razor-thin flat surfels
+            sc_export_log[:, 2] = math.log(max(1e-4 * scene_scale, 1e-6))
+
         n_saved = save_standard_3dgs_ply(
             params["means"][keep],
-            params["scales"][keep],
+            sc_export_log,
             params["quats"][keep],
             params["opacities"][keep],
             params["sh0"][keep],
@@ -869,11 +925,29 @@ def train_gsplat_3dgs(
         if out_splat is not None:
             save_standard_3dgs_splat(
                 params["means"][keep],
-                params["scales"][keep],
+                sc_export_log,
                 params["quats"][keep],
                 params["opacities"][keep],
                 params["sh0"][keep],
                 out_splat,
+            )
+        if out_spz is not None:
+            from pano_gsplat_refine import pack_spz_v2
+            C0 = 0.28209479177387814
+            xyz_np = params["means"][keep].detach().cpu().numpy().astype(np.float32)
+            sc_np = np.exp(sc_export_log.detach().clamp(max=2.0).cpu().numpy()).astype(np.float32)
+            q_np = F.normalize(params["quats"][keep].detach(), dim=-1).cpu().numpy().astype(np.float32)
+            op_np = torch.sigmoid(params["opacities"][keep].detach()).cpu().numpy().reshape(-1)
+            rgb_np = np.clip(0.5 + C0 * params["sh0"][keep].detach().cpu().numpy().reshape(-1, 3), 0.0, 1.0)
+            pack_spz_v2(
+                xyz=xyz_np,
+                scales=sc_np,
+                quats_wxyz=q_np,
+                rgb_srgb=rgb_np,
+                opacities=op_np,
+                out_path=out_spz,
+                fractional_bits=12,
+                compresslevel=4,
             )
 
     stats = {
@@ -885,10 +959,13 @@ def train_gsplat_3dgs(
         "difix_views": difix_views_added,
         "resolution": [W, H],
         "strategy": strategy_type,
+        "splat_mode": splat_mode,
         "ply_mb": round(out_ply.stat().st_size / 1e6, 2),
     }
     if out_splat is not None and out_splat.exists():
         stats["splat_mb"] = round(out_splat.stat().st_size / 1e6, 2)
+    if out_spz is not None and out_spz.exists():
+        stats["spz_mb"] = round(out_spz.stat().st_size / 1e6, 2)
     return stats
 
 
@@ -949,8 +1026,11 @@ def reconstruct_video_to_3dgs(
     difix_url: str = "http://127.0.0.1:8002/difix",
     difix_num_views: int = 8,
     prune_floaters: bool = False,
+    pose_backend: str = "da3",               # "da3" | "vggt" | "colmap"
+    splat_mode: str = "3dgs",                # "3dgs" | "2dgs"
+    export_spz: bool = False,
 ) -> dict[str, Any]:
-    """Full video -> crisp multi-view 3DGS .ply/.splat + cameras.json."""
+    """Full video -> crisp multi-view 3DGS/2DGS .ply/.splat/.spz + cameras.json."""
     t_total = time.perf_counter()
     work_dir.mkdir(parents=True, exist_ok=True)
     frames_dir = work_dir / "frames"
@@ -961,37 +1041,80 @@ def reconstruct_video_to_3dgs(
         assert video_path is not None, "Either video_path or pre_extracted_frames is required"
         frame_paths = extract_keyframes(video_path, frames_dir, num_frames=num_frames, max_width=max_width)
 
-    t_da3 = time.perf_counter()
-    model = get_da3_model(da3_model, device="cuda")
-    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
-        pred = model.inference(
-            [str(p) for p in frame_paths],
-            process_res=da3_res,
-            infer_gs=False,
-            ref_view_strategy="first",
-        )
-    torch.cuda.synchronize()
-    da3_sec = time.perf_counter() - t_da3
-    print(f"[DA3] Poses & depth ready in {da3_sec:.2f}s | depth shape={pred.depth.shape}", flush=True)
+    pb = pose_backend.lower()
+    extra_pose_stats: dict[str, Any] = {"pose_backend": pb}
+    depth_maps = conf_maps = None
 
-    init_pts, init_rgb, init_radii = build_initial_point_cloud(
-        pred.depth,
-        pred.conf,
-        pred.extrinsics,
-        pred.intrinsics,
-        pred.processed_images,
-        max_points=340_000,
-    )
+    if pb == "colmap":
+        import pose_backends
+        cres = pose_backends.run_colmap_poses_and_points(frame_paths, work_dir)
+        frame_paths = cres["frame_paths"]
+        extrinsics = cres["extrinsics"]
+        intrinsics = cres["intrinsics"]
+        ref_hw = cres["ref_hw"]
+        init_pts = cres["init_pts"]
+        init_rgb = cres["init_rgb"]
+        init_radii = cres["init_radii"]
+        pose_sec = cres["pose_sec"]
+        extra_pose_stats.update(cres["extra_stats"])
+        depth_median = float(np.median(np.linalg.norm(init_pts, axis=1)))
+    elif pb == "vggt":
+        import pose_backends
+        vres = pose_backends.run_vggt_poses_and_depth(frame_paths, device="cuda")
+        extrinsics = vres["extrinsics"]
+        intrinsics = vres["intrinsics"]
+        depth_maps = vres["depth"]
+        conf_maps = vres["conf"]
+        ref_hw = (int(depth_maps.shape[1]), int(depth_maps.shape[2]))
+        pose_sec = vres["pose_sec"]
+        extra_pose_stats.update(vres["extra_stats"])
+        init_pts, init_rgb, init_radii = build_initial_point_cloud(
+            depth_maps,
+            conf_maps,
+            extrinsics,
+            intrinsics,
+            vres["processed_images"],
+            max_points=360_000,
+        )
+        depth_median = float(np.median(depth_maps))
+    else:
+        t_da3 = time.perf_counter()
+        model = get_da3_model(da3_model, device="cuda")
+        with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+            pred = model.inference(
+                [str(p) for p in frame_paths],
+                process_res=da3_res,
+                infer_gs=False,
+                ref_view_strategy="first",
+            )
+        torch.cuda.synchronize()
+        pose_sec = round(time.perf_counter() - t_da3, 2)
+        print(f"[DA3] Poses & depth ready in {pose_sec:.2f}s | depth shape={pred.depth.shape}", flush=True)
+        extrinsics = pred.extrinsics
+        intrinsics = pred.intrinsics
+        depth_maps = pred.depth
+        conf_maps = pred.conf
+        ref_hw = (int(depth_maps.shape[1]), int(depth_maps.shape[2]))
+        init_pts, init_rgb, init_radii = build_initial_point_cloud(
+            depth_maps,
+            conf_maps,
+            extrinsics,
+            intrinsics,
+            pred.processed_images,
+            max_points=340_000,
+        )
+        depth_median = float(np.median(depth_maps))
 
     out_ply = work_dir / "scene.ply"
     out_splat = (work_dir / "scene.splat") if export_splat else None
+    out_spz = (work_dir / "scene.spz") if export_spz else None
     out_cams = work_dir / "cameras.json"
 
     train_stats = train_gsplat_3dgs(
         frame_paths=frame_paths,
-        extrinsics_w2c=pred.extrinsics,
-        intrinsics_da3=pred.intrinsics,
-        da3_hw=(int(pred.depth.shape[1]), int(pred.depth.shape[2])),
+        extrinsics_w2c=extrinsics,
+        intrinsics_da3=intrinsics,
+        da3_hw=ref_hw,
         init_pts=init_pts,
         init_rgb=init_rgb,
         init_radii=init_radii,
@@ -1002,9 +1125,9 @@ def reconstruct_video_to_3dgs(
         max_gaussians=max_gaussians,
         out_splat=out_splat,
         strategy_type=strategy_type,
-        da3_depth=pred.depth,
-        da3_conf=pred.conf,
-        depth_reg_weight=depth_reg_weight,
+        da3_depth=depth_maps,
+        da3_conf=conf_maps,
+        depth_reg_weight=depth_reg_weight if depth_maps is not None else 0.0,
         aniso_reg_weight=aniso_reg_weight,
         exposure_opt=exposure_opt,
         coarse_to_fine=coarse_to_fine,
@@ -1013,14 +1136,16 @@ def reconstruct_video_to_3dgs(
         difix_url=difix_url,
         difix_num_views=difix_num_views,
         prune_floaters=prune_floaters,
+        splat_mode=splat_mode,
+        out_spz=out_spz,
     )
 
     cam_meta = export_cameras_json(
-        pred.extrinsics,
-        pred.intrinsics,
-        (int(pred.depth.shape[1]), int(pred.depth.shape[2])),
+        extrinsics,
+        intrinsics,
+        ref_hw,
         frame_paths,
-        float(np.median(pred.depth)),
+        depth_median,
         out_cams,
     )
 
@@ -1029,12 +1154,15 @@ def reconstruct_video_to_3dgs(
     return {
         "ply_path": str(out_ply),
         "splat_path": str(out_splat) if out_splat else None,
+        "spz_path": str(out_spz) if out_spz else None,
         "cameras_path": str(out_cams),
         "cameras": cam_meta,
         "stats": {
             **train_stats,
-            "da3_model": da3_model,
-            "da3_sec": round(da3_sec, 2),
+            **extra_pose_stats,
+            "da3_model": da3_model if pb == "da3" else pb,
+            "pose_sec": pose_sec,
+            "da3_sec": pose_sec,
             "total_sec": round(total_sec, 2),
             "num_frames": len(frame_paths),
             "gpu": gpu_name,
