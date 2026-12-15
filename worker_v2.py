@@ -264,11 +264,12 @@ class Handler(BaseHTTPRequestHandler):
                 import anysplat_pipeline as asp
 
                 out_format = str(body.get("out_format", "spz")).lower()
-                default_cap = 1_400_000 if out_format == "spz" else 440_000
+                default_cap = 0 if out_format == "spz" else 440_000
                 max_gaussians = int(body.get("max_gaussians", default_cap))
                 min_opacity = float(body.get("min_opacity", 0.01))
                 model_id = body.get("model_id", "lhjiang/anysplat")
                 return_splat = bool(body.get("return_splat", True))
+                out_export_path = body.get("out_export_path")
 
                 with LOCK:
                     t_req = time.perf_counter()
@@ -309,8 +310,16 @@ class Handler(BaseHTTPRequestHandler):
                             "peak_vram_gb": peak_vram_gb,
                             "vram": get_vram_gb(),
                         }
-                        if return_splat:
-                            raw = Path(res["out_path"]).read_bytes()
+                        out_file = Path(res["out_path"])
+                        if out_export_path:
+                            import shutil as _shutil
+                            dst = Path(out_export_path)
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            _shutil.copyfile(out_file, dst)
+                            resp["spz_bytes"] = dst.stat().st_size
+                            resp["export_path"] = str(dst)
+                        elif return_splat:
+                            raw = out_file.read_bytes()
                             if res["out_format"] == "spz":
                                 resp["spz_bytes"] = len(raw)
                                 resp["spz_b64"] = base64.b64encode(raw).decode("ascii")
