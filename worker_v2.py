@@ -279,9 +279,10 @@ class Handler(BaseHTTPRequestHandler):
                 import pano_gsplat_refine as pgr
                 work_dir = Path(body["work_dir"])
                 out_spz_path = Path(body["out_spz_path"])
-                refine_steps = int(body.get("refine_steps", 300))
+                refine_steps = int(body.get("refine_steps", 0))
                 novel_weight = float(body.get("novel_weight", 0.35))
                 min_opacity = float(body.get("min_opacity", 0.008))
+                fill_holes = bool(body.get("fill_holes", True))
                 with LOCK:
                     res = pgr.refine_pano_gaussians(
                         work_dir=work_dir,
@@ -289,6 +290,7 @@ class Handler(BaseHTTPRequestHandler):
                         refine_steps=refine_steps,
                         novel_weight=novel_weight,
                         min_opacity=min_opacity,
+                        fill_holes=fill_holes,
                         device=DEV,
                     )
                 self._send(200, res)

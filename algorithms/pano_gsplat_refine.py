@@ -10,6 +10,7 @@ import time
 from pathlib import Path
 
 import numpy as np
+from scipy.ndimage import gaussian_filter, maximum_filter
 import torch
 import torch.nn.functional as F
 from PIL import Image
@@ -177,12 +178,131 @@ def render_novel_parallax_views(
     }
 
 
+def apply_3d_hole_fill(
+    xyz: np.ndarray,
+    scales: np.ndarray,
+    quats: np.ndarray,
+    rgb: np.ndarray,
+    opacities: np.ndarray,
+    tangent_dilate: float = 1.32,
+    min_thickness_ratio: float = 0.22,
+):
+    """
+    Server-side deterministic 3DGS hole-closing baked directly into the exported .spz:
+      1. Anti-zebra tangent scale dilation (prevents parallel black stripes at grazing angles)
+      2. Spherical background-extension layer behind occluders & polar seams
+      3. Seamless outer color-matched enclosure shell (0% black void in any 3DGS viewer)
+    """
+    n_orig = len(xyz)
+    scales_new = scales.copy()
+    order = np.argsort(scales_new, axis=-1)
+    rows = np.arange(n_orig)
+    s_min_idx, s_mid_idx, s_max_idx = order[:, 0], order[:, 1], order[:, 2]
+    scales_new[rows, s_mid_idx] = np.minimum(scales_new[rows, s_mid_idx] * tangent_dilate, 0.35)
+    scales_new[rows, s_max_idx] = np.minimum(scales_new[rows, s_max_idx] * tangent_dilate, 0.40)
+    min_floor = np.minimum(scales_new[rows, s_mid_idx] * min_thickness_ratio, 0.015)
+    scales_new[rows, s_min_idx] = np.maximum(scales_new[rows, s_min_idx], min_floor)
+
+    W_sp, H_sp = 512, 256
+    r = np.linalg.norm(xyz, axis=-1)
+    inv_r = 1.0 / np.maximum(r, 1e-6)
+    dx, dy, dz = xyz[:, 0] * inv_r, xyz[:, 1] * inv_r, xyz[:, 2] * inv_r
+    lon = np.arctan2(dx, dz)
+    lat = np.arcsin(np.clip(-dy, -1.0, 1.0))
+
+    ui = np.clip(((lon / (2.0 * np.pi) + 0.5) * W_sp).astype(np.int32), 0, W_sp - 1)
+    vi = np.clip(((0.5 - lat / np.pi) * H_sp).astype(np.int32), 0, H_sp - 1)
+    bidx = vi * W_sp + ui
+
+    vis = (opacities > 0.20) & (r > 0.3) & (r < 25.0)
+    b_vis, r_vis, rgb_vis = bidx[vis], r[vis], rgb[vis]
+    sort_ord = np.lexsort((r_vis, b_vis))
+    b_s, r_s, rgb_s = b_vis[sort_ord], r_vis[sort_ord], rgb_vis[sort_ord]
+
+    uniq, starts, counts = np.unique(b_s, return_index=True, return_counts=True)
+    r_near_map = np.full(H_sp * W_sp, np.nan, dtype=np.float32)
+    r_far_map = np.full(H_sp * W_sp, np.nan, dtype=np.float32)
+    bg_rgb_map = np.zeros((H_sp * W_sp, 3), dtype=np.float32)
+    valid_map = np.zeros(H_sp * W_sp, dtype=bool)
+
+    idx_near = starts + (counts * 0.15).astype(np.int32)
+    idx_far = starts + np.minimum(counts - 1, (counts * 0.85).astype(np.int32))
+    r_near_map[uniq] = r_s[idx_near]
+    r_far_map[uniq] = r_s[idx_far]
+    bg_rgb_map[uniq] = rgb_s[idx_far]
+    valid_map[uniq] = True
+
+    r_near_2d = r_near_map.reshape(H_sp, W_sp)
+    r_far_2d = r_far_map.reshape(H_sp, W_sp)
+    bg_rgb_2d = bg_rgb_map.reshape(H_sp, W_sp, 3)
+    valid_2d = valid_map.reshape(H_sp, W_sp)
+
+    def smooth_fill_2d(arr, mask, sigma):
+        w = mask.astype(np.float32)
+        filled = np.where(mask, arr, 0.0).astype(np.float32)
+        num = gaussian_filter(filled, sigma=sigma, mode=("nearest", "wrap"))
+        den = gaussian_filter(w, sigma=sigma, mode=("nearest", "wrap"))
+        return np.where(den > 1e-6, num / np.maximum(den, 1e-6), 0.0)
+
+    r_far_filled = smooth_fill_2d(r_far_2d, valid_2d, sigma=(2.0, 2.0))
+    r_near_filled = smooth_fill_2d(r_near_2d, valid_2d, sigma=(1.5, 1.5))
+    bg_rgb_filled = np.stack([
+        smooth_fill_2d(bg_rgb_2d[:, :, c], valid_2d, sigma=(1.5, 1.5)) for c in range(3)
+    ], axis=-1)
+
+    local_max_far = maximum_filter(r_far_filled, size=(15, 15), mode=("nearest", "wrap"))
+    bg_depth_behind = gaussian_filter(local_max_far, sigma=(4.0, 4.0), mode=("nearest", "wrap"))
+
+    bg_weight = np.clip((r_far_filled - r_near_filled + 0.25), 0.05, 5.0) * (r_far_filled ** 2)
+    bg_color_ext = np.empty_like(bg_rgb_filled)
+    for c in range(3):
+        num = gaussian_filter(bg_rgb_filled[:, :, c] * bg_weight, sigma=(6.0, 6.0), mode=("nearest", "wrap"))
+        den = gaussian_filter(bg_weight, sigma=(6.0, 6.0), mode=("nearest", "wrap"))
+        bg_color_ext[:, :, c] = np.clip(num / np.maximum(den, 1e-6), 0.0, 1.0)
+
+    u_grid = (np.arange(W_sp, dtype=np.float32) + 0.5) / W_sp
+    v_grid = (np.arange(H_sp, dtype=np.float32) + 0.5) / H_sp
+    lon_g = (u_grid - 0.5) * (2.0 * np.pi)
+    lat_g = (0.5 - v_grid) * np.pi
+    LON, LAT = np.meshgrid(lon_g, lat_g)
+    RAYS = np.stack([np.cos(LAT) * np.sin(LON), -np.sin(LAT), np.cos(LAT) * np.cos(LON)], axis=-1)
+
+    r_layer_a = np.maximum(bg_depth_behind * 1.04, r_far_filled + 0.12)
+    xyz_a = (RAYS * r_layer_a[:, :, None]).reshape(-1, 3).astype(np.float32)
+    cell_arc_a = np.clip((r_layer_a * (2.0 * math.pi / W_sp) * 1.65).reshape(-1, 1), 0.02, 0.45).astype(np.float32)
+    sc_a = np.repeat(cell_arc_a, 3, axis=1)
+    q_a = np.zeros((len(xyz_a), 4), dtype=np.float32)
+    q_a[:, 0] = 1.0
+    rgb_a = bg_color_ext.reshape(-1, 3).astype(np.float32)
+    op_a = np.full(len(xyz_a), 0.96, dtype=np.float32)
+
+    W_b = W_sp // 2
+    r_b = r_layer_a[::2, ::2] * 1.28
+    xyz_b = (RAYS[::2, ::2] * r_b[:, :, None]).reshape(-1, 3).astype(np.float32)
+    cell_arc_b = np.clip((r_b * (2.0 * math.pi / W_b) * 1.8).reshape(-1, 1), 0.05, 0.70).astype(np.float32)
+    sc_b = np.repeat(cell_arc_b, 3, axis=1)
+    q_b = np.zeros((len(xyz_b), 4), dtype=np.float32)
+    q_b[:, 0] = 1.0
+    rgb_b = bg_color_ext[::2, ::2].reshape(-1, 3).astype(np.float32)
+    op_b = np.full(len(xyz_b), 0.98, dtype=np.float32)
+
+    return (
+        np.concatenate([xyz, xyz_a, xyz_b], axis=0),
+        np.concatenate([scales_new, sc_a, sc_b], axis=0),
+        np.concatenate([quats, q_a, q_b], axis=0),
+        np.concatenate([rgb, rgb_a, rgb_b], axis=0),
+        np.concatenate([opacities, op_a, op_b], axis=0),
+        len(xyz_a) + len(xyz_b),
+    )
+
+
 def refine_pano_gaussians(
     work_dir: Path,
     out_spz_path: Path,
-    refine_steps: int = 300,
+    refine_steps: int = 0,
     novel_weight: float = 0.35,
     min_opacity: float = 0.008,
+    fill_holes: bool = True,
     device: str = "cuda",
 ) -> dict:
     """
@@ -347,6 +467,12 @@ def refine_pano_gaussians(
     )
     xyz_f, sc_f, q_f, op_f, rgb_f = xyz_f[keep], sc_f[keep], q_f[keep], op_f[keep], rgb_f[keep]
 
+    t_hf = time.perf_counter()
+    added_fill = 0
+    if fill_holes:
+        xyz_f, sc_f, q_f, rgb_f, op_f, added_fill = apply_3d_hole_fill(xyz_f, sc_f, q_f, rgb_f, op_f)
+    hole_fill_ms = round((time.perf_counter() - t_hf) * 1000.0, 1)
+
     num_exported, spz_bytes = pack_spz_v2(xyz_f, sc_f, q_f, rgb_f, op_f, out_spz_path)
     export_ms = round((time.perf_counter() - t_exp) * 1000.0, 1)
 
@@ -363,6 +489,8 @@ def refine_pano_gaussians(
         "psnr_after_db": psnr_after,
         "reverted_to_init": reverted,
         "input_gaussians": int(len(data["xyz"])),
+        "hole_fill_added": added_fill,
+        "hole_fill_ms": hole_fill_ms,
         "exported_gaussians": num_exported,
         "spz_bytes": spz_bytes,
         "refine_ms": opt_ms,

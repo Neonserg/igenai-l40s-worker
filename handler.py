@@ -208,8 +208,8 @@ def handler(job):
             if not s1.get("ok"):
                 return {"ok": False, "stage": "1_sharp_init", "details": s1, "gpu": gpu_info()}
 
-            # Stage 2: gsplat renders 8 shifted parallax views
-            use_difix = bool(inp.get("use_difix", True))
+            # Stage 2: optional gsplat novel parallax render + Difix3D+ repair
+            use_difix = bool(inp.get("use_difix", False))
             s2 = None
             s3 = None
             if use_difix:
@@ -230,13 +230,14 @@ def handler(job):
                 if not s3.get("ok"):
                     return {"ok": False, "stage": "3_difix", "s1": s1, "s2": s2, "details": s3, "gpu": gpu_info()}
 
-            # Stage 4: gsplat 1.5.3 fine-tuning + Niantic SPZ v2 export (ALL surviving Gaussians!)
+            # Stage 4: optional gsplat fine-tuning + 3D hole-fill + Niantic SPZ v2 export
             s4 = forward_json(V2_URL, "/pano_gsplat_refine", {
                 "work_dir": str(work_dir),
                 "out_spz_path": str(out_spz_path),
-                "refine_steps": int(inp.get("refine_steps", 300)),
+                "refine_steps": int(inp.get("refine_steps", 0)),
                 "novel_weight": float(inp.get("novel_weight", 0.35)),
                 "min_opacity": float(inp.get("min_opacity", 0.008)),
+                "fill_holes": bool(inp.get("fill_holes", True)),
             }, timeout=360)
             if not s4.get("ok"):
                 return {"ok": False, "stage": "4_gsplat_refine", "s1": s1, "s2": s2, "s3": s3, "details": s4, "gpu": gpu_info()}
