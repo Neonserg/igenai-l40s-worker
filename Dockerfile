@@ -100,4 +100,7 @@ RUN git clone --depth 1 https://github.com/InternRobotics/AnySplat.git /app/vend
 COPY algorithms/ /app/algorithms/
 COPY worker_v2.py worker_sharp_difix.py handler.py /app/
 
+# Verify AnySplat imports cleanly at build time
+RUN /opt/venv-v2/bin/python -c "import sys; sys.path.insert(0,'/app/algorithms'); import anysplat_pipeline as asp; asp._install_shims(); sys.path.insert(0,'/app/vendor/AnySplat'); from src.model.model.anysplat import AnySplat; from src.utils.image import process_image; print('AnySplat import OK!')"
+
 CMD ["/opt/conda/bin/python", "-u", "/app/handler.py"]

@@ -49,6 +49,30 @@ def _install_shims():
         dgr.GaussianRasterizer = object
         sys.modules["diff_gaussian_rasterization"] = dgr
 
+    # Stub unused training/eval-only packages that AnySplat's __init__.py eagerly imports
+    for mod_name in (
+        "lightning",
+        "lightning.pytorch",
+        "lightning.pytorch.utilities",
+        "wandb",
+        "moviepy",
+        "moviepy.editor",
+        "open3d",
+        "viser",
+        "nerfview",
+        "trimesh",
+        "pycolmap",
+        "skvideo",
+        "skvideo.io",
+        "xformers",
+        "xformers.ops",
+    ):
+        if mod_name not in sys.modules:
+            m = types.ModuleType(mod_name)
+            m.LightningModule = object
+            m.rank_zero_only = lambda fn: fn
+            sys.modules[mod_name] = m
+
 
 _MODEL_CACHE: dict[str, Any] = {}
 
