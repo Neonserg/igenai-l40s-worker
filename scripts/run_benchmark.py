@@ -53,7 +53,8 @@ def run_job(key, ep_id, payload, label="job", timeout_s=600):
     }
     req = urllib.request.Request(
         f"https://api.runpod.ai/v2/{ep_id}/run",
-        data=json.dumps({"input": payload}).encode("utf-8"),
+        # policy.ttl: job self-expires (incl. queue time) so an orphaned job can't keep waking workers for 24h
+        data=json.dumps({"input": payload, "policy": {"ttl": (timeout_s + 60) * 1000}}).encode("utf-8"),
         headers=headers,
         method="POST",
     )

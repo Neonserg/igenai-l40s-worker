@@ -63,6 +63,8 @@ def start_daemon(name, python_bin, script_path, port, hf_dir):
     env["HUGGINGFACE_HUB_CACHE"] = str(hf_dir / "hub")
     env["TORCH_HOME"] = str(TORCH_DIR)
     env["XDG_CACHE_HOME"] = str(VOLUME_ROOT / "xdg_cache")
+    # Global Volume forbids chmod/copystat -> dynamic remote-code modules (difix_ref UNet) must live on local disk
+    env["HF_MODULES_CACHE"] = f"/tmp/hf_modules_{name}"
     if name == "v2":
         env["V2_PORT"] = str(port)
     else:

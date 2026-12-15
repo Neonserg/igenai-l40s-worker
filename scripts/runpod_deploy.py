@@ -125,7 +125,13 @@ def cmd_deploy(args, env):
         "count": 1,
     }
     if not args.allow_any_ada48:
-        gpu_cfg["excludedTypes"] = ["NVIDIA L40", "NVIDIA RTX 6000 Ada Generation"]
+        # ADA_48_PRO also contains Blackwell MIG slices (sm_120) unsupported by torch 2.6+cu124 -> L40S only
+        gpu_cfg["excludedTypes"] = [
+            "NVIDIA L40",
+            "NVIDIA RTX 6000 Ada Generation",
+            "NVIDIA RTX PRO 6000 Blackwell Server Edition MIG 2g.48gb",
+        ]
+        gpu_cfg["minCudaVersion"] = "12.4"
 
     payload = {
         "name": args.name,
