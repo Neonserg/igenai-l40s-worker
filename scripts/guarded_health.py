@@ -23,7 +23,16 @@ def stop(reason):
 
 
 print("[guard] scale max=1:", api("PATCH", f"/v2/serverless/{EP}", {"workers": {"max": 1, "min": 0}}, key=K)[0], flush=True)
-job = ai("POST", "/run", {"input": {"action": "health"}, "policy": {"ttl": (TIMEOUT + 60) * 1000}})["id"]
+job = None
+for attempt in range(10):
+    time.sleep(3)
+    try:
+        job = ai("POST", "/run", {"input": {"action": "health"}, "policy": {"ttl": (TIMEOUT + 60) * 1000}})["id"]
+        break
+    except Exception as e:
+        print(f"[guard] submit retry {attempt+1}: {e}", flush=True)
+if not job:
+    stop("failed to submit health job after retries")
 print("[guard] job", job, flush=True)
 t0 = time.time(); last = None; unhealthy_seen = 0
 while True:

@@ -105,11 +105,23 @@ def ensure_sharp():
 def ensure_difix():
     if STATE["difix"] is None:
         t0 = time.perf_counter()
-        print(f"[worker_sharp] Loading nvidia/difix_ref onto {DEV}...", flush=True)
+        difix_dir = MODELS_DIR / "difix_ref"
+        idx_file = difix_dir / "model_index.json"
+        if not (idx_file.exists() and idx_file.stat().st_size > 10):
+            from huggingface_hub import snapshot_download
+            print(f"[worker_sharp] Downloading nvidia/difix_ref (plain files, no symlinks) to {difix_dir}...", flush=True)
+            difix_dir.mkdir(parents=True, exist_ok=True)
+            snapshot_download(
+                repo_id="nvidia/difix_ref",
+                local_dir=str(difix_dir),
+                local_dir_use_symlinks=False,
+            )
+        print(f"[worker_sharp] Loading nvidia/difix_ref from {difix_dir} onto {DEV}...", flush=True)
         pipe = DifixPipeline.from_pretrained(
-            "nvidia/difix_ref",
+            str(difix_dir),
             torch_dtype=torch.float16 if DEV == "cuda" else torch.float32,
             trust_remote_code=True,
+            local_files_only=True,
         )
         pipe.to(DEV)
         STATE["difix"] = pipe

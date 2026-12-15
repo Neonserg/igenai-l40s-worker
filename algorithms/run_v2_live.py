@@ -59,8 +59,15 @@ def load_warm_models(target_dev='cuda', sam_size='small'):
     geocalib = GeoCalib().to(target_dev).eval()
 
     repo = {'tiny': 'facebook/sam2.1-hiera-tiny', 'small': 'facebook/sam2.1-hiera-small', 'large': 'facebook/sam2.1-hiera-large'}[sam_size]
-    sam_proc = Sam2Processor.from_pretrained(repo)
-    sam_model = Sam2Model.from_pretrained(repo).to(target_dev).eval()
+    sam_dir = MODELS_DIR / f'sam2_{sam_size}'
+    cfg_ok = (sam_dir / 'config.json').exists() and (sam_dir / 'config.json').stat().st_size > 10
+    proc_ok = (sam_dir / 'processor_config.json').exists() and (sam_dir / 'processor_config.json').stat().st_size > 10
+    if not (cfg_ok and proc_ok):
+        from huggingface_hub import snapshot_download
+        sam_dir.mkdir(parents=True, exist_ok=True)
+        snapshot_download(repo_id=repo, local_dir=str(sam_dir))
+    sam_proc = Sam2Processor.from_pretrained(str(sam_dir), local_files_only=True)
+    sam_model = Sam2Model.from_pretrained(str(sam_dir), local_files_only=True).to(target_dev).eval()
 
     pose_model = None
     try:

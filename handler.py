@@ -25,11 +25,14 @@ BOOT_T0 = time.perf_counter()
 
 VOLUME_ROOT = Path("/runpod-volume") if Path("/runpod-volume").exists() else Path("/tmp/model_cache")
 MODELS_DIR = VOLUME_ROOT / "models"
-HF_V2_DIR = VOLUME_ROOT / "hf_v2"
-HF_DIFIX_DIR = VOLUME_ROOT / "hf_difix"
 TORCH_DIR = VOLUME_ROOT / "torch_cache"
 
-for d in (MODELS_DIR, HF_V2_DIR, HF_DIFIX_DIR, TORCH_DIR):
+# Keep HF_HOME / modules cache on local NVMe (/tmp) because RunPod Global Volumes are FUSE/object-storage
+# and break POSIX symlinks + chmod used by HuggingFace Hub cache. Persistent models live as plain files in MODELS_DIR.
+HF_V2_DIR = Path("/tmp/hf_v2")
+HF_DIFIX_DIR = Path("/tmp/hf_difix")
+
+for d in (MODELS_DIR, TORCH_DIR, HF_V2_DIR, HF_DIFIX_DIR):
     d.mkdir(parents=True, exist_ok=True)
 
 V2_URL = "http://127.0.0.1:8001"
@@ -62,7 +65,7 @@ def start_daemon(name, python_bin, script_path, port, hf_dir):
     env["HF_HOME"] = str(hf_dir)
     env["HUGGINGFACE_HUB_CACHE"] = str(hf_dir / "hub")
     env["TORCH_HOME"] = str(TORCH_DIR)
-    env["XDG_CACHE_HOME"] = str(VOLUME_ROOT / "xdg_cache")
+    env["XDG_CACHE_HOME"] = f"/tmp/xdg_cache_{name}"
     # Global Volume forbids chmod/copystat -> dynamic remote-code modules (difix_ref UNet) must live on local disk
     env["HF_MODULES_CACHE"] = f"/tmp/hf_modules_{name}"
     if name == "v2":
