@@ -144,11 +144,13 @@ def run_colmap_poses_and_points(
     sparse_dir.mkdir(parents=True, exist_ok=True)
 
     # Extract SIFT features (single shared pinhole/radial camera for video orbit)
+    reader_opts = pycolmap.ImageReaderOptions()
+    reader_opts.camera_model = "SIMPLE_RADIAL"
     pycolmap.extract_features(
         database_path=str(db_path),
         image_path=str(img_dir),
         camera_mode=pycolmap.CameraMode.SINGLE,
-        camera_model="SIMPLE_RADIAL",
+        reader_options=reader_opts,
     )
     pycolmap.match_exhaustive(database_path=str(db_path))
 
