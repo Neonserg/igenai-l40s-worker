@@ -106,6 +106,6 @@ COPY algorithms/ /app/algorithms/
 COPY worker_v2.py worker_sharp_difix.py handler.py /app/
 
 # Verify AnySplat, VGGT, and pycolmap import cleanly at build time
-RUN /opt/venv-v2/bin/python -c "import sys; sys.path.insert(0,'/app/algorithms'); import anysplat_pipeline as asp; asp._install_shims(); sys.path.insert(0,'/app/vendor/AnySplat'); from src.model.model.anysplat import AnySplat; from src.utils.image import process_image; sys.path.insert(0,'/app/vendor/vggt'); from vggt.models.vggt import VGGT; import pycolmap; print('AnySplat + VGGT + pycolmap OK!', pycolmap.__version__)"
+RUN /opt/venv-v2/bin/python -c "import sys; sys.path.insert(0,'/app/algorithms'); import anysplat_pipeline as asp; asp._install_shims(); sys.path.insert(0,'/app/vendor/AnySplat'); from src.model.model.anysplat import AnySplat; from src.utils.image import process_image; sys.path.insert(0,'/app/vendor/vggt'); from vggt.models.vggt import VGGT; import pycolmap; print('AnySplat + VGGT + pycolmap OK!', getattr(pycolmap, '__version__', 'installed'), hasattr(pycolmap, 'incremental_mapping'))"
 
 CMD ["/opt/conda/bin/python", "-u", "/app/handler.py"]

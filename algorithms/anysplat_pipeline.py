@@ -61,7 +61,6 @@ def _install_shims():
         "viser",
         "nerfview",
         "trimesh",
-        "pycolmap",
         "skvideo",
         "skvideo.io",
         "xformers",
