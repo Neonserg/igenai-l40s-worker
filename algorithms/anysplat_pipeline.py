@@ -121,22 +121,23 @@ def get_anysplat_model(model_id: str = "lhjiang/anysplat", device: str = "cuda")
     return model
 
 
-def save_anysplat_to_splat(
+def save_anysplat_output(
     means: torch.Tensor,       # [N, 3]
     scales: torch.Tensor,      # [N, 3] linear scale
     rotations: torch.Tensor,   # [N, 4] xyzw quaternion
     harmonics: torch.Tensor,   # [N, 3, d_sh]
     opacities: torch.Tensor,   # [N] linear opacity in [0, 1]
     out_path: Path,
-    max_gaussians: int = 450_000,
+    out_format: str = "spz",
+    max_gaussians: int = 1_600_000,
     min_opacity: float = 0.01,
 ) -> dict[str, Any]:
-    """Export AnySplat Gaussians to standard 32-byte/Gaussian .splat file for SparkJS."""
+    """Export AnySplat Gaussians to SPZ v2 (.spz) or .splat with depth-fair uniform subsampling."""
     C0 = 0.28209479177387814
     xyz = means.detach().float().cpu().numpy().astype(np.float32)
     sc = scales.detach().float().cpu().numpy().astype(np.float32)
     q_xyzw = F.normalize(rotations.detach().float(), dim=-1).cpu().numpy().astype(np.float32)
-    # AnySplat rotations are (x, y, z, w) -> standard .splat expects (w, x, y, z)
+    # AnySplat rotations are (x, y, z, w) -> SPZ/.splat expect (w, x, y, z)
     q_wxyz = np.stack([q_xyzw[:, 3], q_xyzw[:, 0], q_xyzw[:, 1], q_xyzw[:, 2]], axis=-1)
     op = opacities.detach().float().cpu().numpy().reshape(-1).clip(0.0, 1.0)
     f_dc = harmonics[..., 0].detach().float().cpu().numpy().reshape(-1, 3)
@@ -146,12 +147,31 @@ def save_anysplat_to_splat(
     keep = (op >= min_opacity) & np.isfinite(xyz).all(axis=1) & np.isfinite(sc).all(axis=1)
     xyz, sc, q_wxyz, op, rgb = xyz[keep], sc[keep], q_wxyz[keep], op[keep], rgb[keep]
 
-    # Sort descending by visual importance (volume * opacity) and cap if needed
-    imp = sc[:, 0] * sc[:, 1] * sc[:, 2] * op
-    order = np.argsort(-imp)
-    if max_gaussians > 0 and len(order) > max_gaussians:
-        order = order[:max_gaussians]
-    xyz, sc, q_wxyz, op, rgb = xyz[order], sc[order], q_wxyz[order], op[order], rgb[order]
+    # Uniform deterministic subsampling preserves BOTH tiny foreground splats and large background splats equally!
+    if max_gaussians > 0 and len(xyz) > max_gaussians:
+        rng = np.random.default_rng(42)
+        sel = rng.choice(len(xyz), size=max_gaussians, replace=False)
+        sel.sort()
+        xyz, sc, q_wxyz, op, rgb = xyz[sel], sc[sel], q_wxyz[sel], op[sel], rgb[sel]
+
+    if out_format == "spz":
+        from pano_gsplat_refine import pack_spz_v2
+        n_pts, sz_bytes = pack_spz_v2(
+            xyz=xyz,
+            scales=sc,
+            quats_wxyz=q_wxyz,
+            rgb_srgb=rgb,
+            opacities=op,
+            out_path=out_path,
+            fractional_bits=12,
+            compresslevel=4,
+        )
+        return {
+            "raw_gaussians": int(n_raw),
+            "saved_gaussians": int(n_pts),
+            "format": "spz",
+            "file_mb": round(sz_bytes / 1e6, 2),
+        }
 
     rgba = np.empty((len(xyz), 4), dtype=np.uint8)
     rgba[:, :3] = np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
@@ -175,18 +195,20 @@ def save_anysplat_to_splat(
     return {
         "raw_gaussians": int(n_raw),
         "saved_gaussians": int(len(xyz)),
-        "splat_mb": round(out_path.stat().st_size / 1e6, 2),
+        "format": "splat",
+        "file_mb": round(out_path.stat().st_size / 1e6, 2),
     }
 
 
 def run_anysplat_from_frames(
     frame_paths: list[Path],
     work_dir: Path,
-    max_gaussians: int = 450_000,
+    out_format: str = "spz",
+    max_gaussians: int = 1_600_000,
     min_opacity: float = 0.01,
     model_id: str = "lhjiang/anysplat",
 ) -> dict[str, Any]:
-    """Run feed-forward AnySplat on a list of frame paths -> .splat + cameras.json."""
+    """Run feed-forward AnySplat on a list of frame paths -> .spz/.splat + cameras.json."""
     t_total = time.perf_counter()
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
 
@@ -210,14 +232,16 @@ def run_anysplat_from_frames(
         torch.cuda.synchronize()
     inf_s = round(time.perf_counter() - t_inf0, 2)
 
-    out_splat = work_dir / "anysplat.splat"
-    exp_stats = save_anysplat_to_splat(
+    ext_name = "spz" if out_format == "spz" else "splat"
+    out_file = work_dir / f"anysplat.{ext_name}"
+    exp_stats = save_anysplat_output(
         gaussians.means[0],
         gaussians.scales[0],
         gaussians.rotations[0],
         gaussians.harmonics[0],
         gaussians.opacities[0],
-        out_splat,
+        out_file,
+        out_format=out_format,
         max_gaussians=max_gaussians,
         min_opacity=min_opacity,
     )
@@ -244,7 +268,8 @@ def run_anysplat_from_frames(
     }
 
     return {
-        "splat_path": str(out_splat),
+        "out_path": str(out_file),
+        "out_format": ext_name,
         "cameras": cam_meta,
         "stats": {
             **exp_stats,

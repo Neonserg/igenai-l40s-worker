@@ -263,7 +263,9 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/anysplat":
                 import anysplat_pipeline as asp
 
-                max_gaussians = int(body.get("max_gaussians", 450_000))
+                out_format = str(body.get("out_format", "spz")).lower()
+                default_cap = 1_400_000 if out_format == "spz" else 440_000
+                max_gaussians = int(body.get("max_gaussians", default_cap))
                 min_opacity = float(body.get("min_opacity", 0.01))
                 model_id = body.get("model_id", "lhjiang/anysplat")
                 return_splat = bool(body.get("return_splat", True))
@@ -289,6 +291,7 @@ class Handler(BaseHTTPRequestHandler):
                         res = asp.run_anysplat_from_frames(
                             frame_paths=frame_paths,
                             work_dir=tmp_dir / "work",
+                            out_format=out_format,
                             max_gaussians=max_gaussians,
                             min_opacity=min_opacity,
                             model_id=model_id,
@@ -307,11 +310,15 @@ class Handler(BaseHTTPRequestHandler):
                             "vram": get_vram_gb(),
                         }
                         if return_splat:
-                            raw = Path(res["splat_path"]).read_bytes()
-                            gz = gzip.compress(raw, compresslevel=6)
-                            resp["splat_bytes"] = len(raw)
-                            resp["splat_gzip_bytes"] = len(gz)
-                            resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+                            raw = Path(res["out_path"]).read_bytes()
+                            if res["out_format"] == "spz":
+                                resp["spz_bytes"] = len(raw)
+                                resp["spz_b64"] = base64.b64encode(raw).decode("ascii")
+                            else:
+                                gz = gzip.compress(raw, compresslevel=6)
+                                resp["splat_bytes"] = len(raw)
+                                resp["splat_gzip_bytes"] = len(gz)
+                                resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
 
                     if DEV == "cuda":
                         torch.cuda.empty_cache()
