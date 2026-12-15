@@ -212,15 +212,15 @@ def build_initial_point_cloud(
     rgb_list = []
     scale_list = []
 
-    conf_thresh = float(np.percentile(conf, 25))
-    pts_per_view = max(2000, max_points // max(1, n_views))
+    conf_thresh = float(np.percentile(conf, 8))
+    pts_per_view = max(2500, max_points // max(1, n_views))
 
     for i in range(n_views):
         d = depth[i].reshape(-1)
         c = conf[i].reshape(-1)
         rgb = images_rgb[i].reshape(-1, 3).astype(np.float32) / 255.0
 
-        d_hi = float(np.percentile(d[d > 0], 98)) if np.any(d > 0) else 10.0
+        d_hi = float(np.percentile(d[d > 0], 99.5)) if np.any(d > 0) else 10.0
         valid = (d > 1e-3) & (d <= d_hi) & (c >= conf_thresh)
         valid_idx = np.where(valid)[0]
         if len(valid_idx) == 0:
@@ -549,10 +549,10 @@ def train_gsplat_3dgs(
         strategy_state = strategy.initialize_state()
     else:
         strategy = DefaultStrategy(
-            prune_opa=0.008,
-            grow_grad2d=0.0006,
+            prune_opa=0.006,
+            grow_grad2d=0.00045,
             grow_scale3d=0.01,
-            prune_scale3d=0.12,
+            prune_scale3d=0.50,
             refine_start_iter=250,
             refine_stop_iter=refine_stop,
             refine_every=120,
@@ -712,6 +712,7 @@ def train_gsplat_3dgs(
             sh_degree=active_sh,
             absgrad=(not use_mcmc),
             packed=False,
+            rasterize_mode="antialiased",
             render_mode=r_mode,
         )
 
@@ -765,9 +766,11 @@ def train_gsplat_3dgs(
             if aniso_reg_weight > 0.0:
                 s_max = sc_lin.max(dim=-1).values
                 s_min = sc_lin.min(dim=-1).values.clamp(min=1e-5)
+                # Distance-relative scale check so distant buildings/sky are NOT shrunk
+                d_cam_cur = torch.linalg.norm(params["means"].detach() - cam_centers[cam_idx], dim=-1).clamp(min=0.1 * scene_scale)
                 loss = loss + aniso_reg_weight * (
-                    F.relu(s_max / s_min - 8.0).mean()
-                    + F.relu(s_max - 0.10 * scene_scale).mean()
+                    F.relu(s_max / s_min - 9.0).mean()
+                    + F.relu(s_max / d_cam_cur - 0.14).mean()
                 )
 
             if exposure_opt and cam_idx > 0:
@@ -840,14 +843,14 @@ def train_gsplat_3dgs(
             s_max = sc_lin.max(dim=-1).values
             s_min = sc_lin.min(dim=-1).values.clamp(min=1e-5)
             aspect = s_max / s_min
-            # Distance to nearest camera center
+            # Distance to nearest camera center (angular scale check preserves distant background/sky)
             dists = torch.cdist(params["means"], cam_centers)  # [N, V]
-            min_cam_d = dists.min(dim=-1).values
+            min_cam_d = dists.min(dim=-1).values.clamp(min=0.05 * scene_scale)
             keep = (
-                (opa > 0.012)
-                & (s_max < 0.18 * scene_scale)
+                (opa > 0.01)
+                & ((s_max / min_cam_d) < 0.22)
                 & ~((aspect > 18.0) & (opa < 0.15))
-                & (min_cam_d > 0.03 * scene_scale)
+                & (dists.min(dim=-1).values > 0.03 * scene_scale)
             )
             pruned_count = int((~keep).sum().item())
         else:
@@ -977,7 +980,7 @@ def reconstruct_video_to_3dgs(
         pred.extrinsics,
         pred.intrinsics,
         pred.processed_images,
-        max_points=260_000,
+        max_points=340_000,
     )
 
     out_ply = work_dir / "scene.ply"

@@ -160,13 +160,14 @@ def cmd_deploy(args, env):
     if ep_id:
         st, existing = api("GET", f"/v2/serverless/{ep_id}", key=key)
         if st == 200:
-            print(f"[deploy] Updating existing endpoint {ep_id}...", flush=True)
+            print(f"[deploy] Updating existing endpoint {ep_id} (preserving workers config unless --update-workers)...", flush=True)
             patch_body = {
                 "image": args.image,
                 "gpu": gpu_cfg,
-                "workers": payload["workers"],
                 "timeout": payload["timeout"],
             }
+            if getattr(args, "update_workers", False):
+                patch_body["workers"] = payload["workers"]
             if ep_env:
                 patch_body["env"] = ep_env
             st2, res2 = api("PATCH", f"/v2/serverless/{ep_id}", patch_body, key=key)
@@ -251,8 +252,9 @@ def main():
     d.add_argument("--vol-name", default="igenai-l40s-models")
     d.add_argument("--vol-gb", type=int, default=30)
     d.add_argument("--disk-gb", type=int, default=20)
-    d.add_argument("--max-workers", type=int, default=1)
-    d.add_argument("--idle-timeout", type=int, default=120)
+    d.add_argument("--max-workers", type=int, default=2)
+    d.add_argument("--idle-timeout", type=int, default=20)
+    d.add_argument("--update-workers", action="store_true")
     d.add_argument("--no-volume", action="store_true")
     d.add_argument("--global-volume", action="store_true", default=True)
     d.add_argument("--regional-volume", dest="global_volume", action="store_false")
