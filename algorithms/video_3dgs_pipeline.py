@@ -703,7 +703,7 @@ def train_gsplat_3dgs(
                 vm = delta @ vm
 
         colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
-        r_mode = "RGB+ED" if (cur_depth_gt is not None) else "RGB"
+        r_mode = "RGB+ED" if (cur_depth_gt is not None or (use_2dgs and step >= 300)) else "RGB"
         render_normals = surf_normals = render_distort = None
         if use_2dgs:
             renders, alphas, render_normals, surf_normals, render_distort, _, info = rasterization_2dgs(
