@@ -380,9 +380,13 @@ def _call_difix_batch(
     if not data.get("ok") or not data.get("results"):
         return None
     out_imgs = []
-    for rec in data["results"]:
+    for rec, src_img in zip(data["results"], rendered_imgs):
         raw = base64.b64decode(rec["image_b64"])
         im = Image.open(io.BytesIO(raw)).convert("RGB")
+        # Difix3D+ (VAE) rounds dimensions to multiples of 8 (e.g. 540 -> 536); restore exact render size
+        th, tw = src_img.shape[:2]
+        if im.size != (tw, th):
+            im = im.resize((tw, th), Image.Resampling.LANCZOS)
         out_imgs.append(np.asarray(im, dtype=np.float32) / 255.0)
     return out_imgs
 
