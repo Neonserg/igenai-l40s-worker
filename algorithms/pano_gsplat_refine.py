@@ -70,8 +70,8 @@ def pack_spz_v2(
     sh0 = (np.clip(rgb_srgb, 0.0, 1.0) - 0.5) / C0
     colors_u8 = np.clip(np.round((sh0 * 0.15 + 0.5) * 255.0), 0, 255).astype(np.uint8)
 
-    # 4. Scales: log(scale) quantized as (log_scale + 10.0) * 16.0 -> uint8
-    log_sc = np.log(np.clip(scales, 1e-6, 10.0))
+    # 4. Scales: log(scale) quantized as (log_scale + 10.0) * 16.0 -> uint8 (supports up to ~378m for outdoor sky)
+    log_sc = np.log(np.clip(scales, 1e-6, 300.0))
     scales_u8 = np.clip(np.round((log_sc + 10.0) * 16.0), 0, 255).astype(np.uint8)
 
     # 5. Rotations (SPZ v2): normalized quaternion with w >= 0, store (x, y, z) as uint8 [0..255]
@@ -194,17 +194,21 @@ def apply_3d_hole_fill(
       3. Seamless outer color-matched enclosure shell (0% black void in any 3DGS viewer)
     """
     n_orig = len(xyz)
+    r = np.linalg.norm(xyz, axis=-1)
     scales_new = scales.copy()
     order = np.argsort(scales_new, axis=-1)
     rows = np.arange(n_orig)
     s_min_idx, s_mid_idx, s_max_idx = order[:, 0], order[:, 1], order[:, 2]
-    scales_new[rows, s_mid_idx] = np.minimum(scales_new[rows, s_mid_idx] * tangent_dilate, 0.35)
-    scales_new[rows, s_max_idx] = np.minimum(scales_new[rows, s_max_idx] * tangent_dilate, 0.40)
-    min_floor = np.minimum(scales_new[rows, s_mid_idx] * min_thickness_ratio, 0.015)
+
+    # Distance-proportional dilation: NEVER shrink distant sky/mountain splats!
+    max_dilate_mid = np.maximum(scales_new[rows, s_mid_idx], np.minimum(scales_new[rows, s_mid_idx] * tangent_dilate, r * 0.08 + 0.05))
+    max_dilate_max = np.maximum(scales_new[rows, s_max_idx], np.minimum(scales_new[rows, s_max_idx] * tangent_dilate, r * 0.10 + 0.05))
+    scales_new[rows, s_mid_idx] = max_dilate_mid
+    scales_new[rows, s_max_idx] = max_dilate_max
+    min_floor = np.minimum(scales_new[rows, s_mid_idx] * min_thickness_ratio, r * 0.006 + 0.01)
     scales_new[rows, s_min_idx] = np.maximum(scales_new[rows, s_min_idx], min_floor)
 
     W_sp, H_sp = 512, 256
-    r = np.linalg.norm(xyz, axis=-1)
     inv_r = 1.0 / np.maximum(r, 1e-6)
     dx, dy, dz = xyz[:, 0] * inv_r, xyz[:, 1] * inv_r, xyz[:, 2] * inv_r
     lon = np.arctan2(dx, dz)
@@ -214,7 +218,8 @@ def apply_3d_hole_fill(
     vi = np.clip(((0.5 - lat / np.pi) * H_sp).astype(np.int32), 0, H_sp - 1)
     bidx = vi * W_sp + ui
 
-    vis = (opacities > 0.20) & (r > 0.3) & (r < 25.0)
+    # Include outdoor sky, clouds, mountains, and distant buildings (up to 1500m!)
+    vis = (opacities > 0.15) & (r > 0.3) & (r < 1500.0)
     b_vis, r_vis, rgb_vis = bidx[vis], r[vis], rgb[vis]
     sort_ord = np.lexsort((r_vis, b_vis))
     b_s, r_s, rgb_s = b_vis[sort_ord], r_vis[sort_ord], rgb_vis[sort_ord]
@@ -226,7 +231,7 @@ def apply_3d_hole_fill(
     valid_map = np.zeros(H_sp * W_sp, dtype=bool)
 
     idx_near = starts + (counts * 0.15).astype(np.int32)
-    idx_far = starts + np.minimum(counts - 1, (counts * 0.85).astype(np.int32))
+    idx_far = starts + np.minimum(counts - 1, (counts * 0.90).astype(np.int32))
     r_near_map[uniq] = r_s[idx_near]
     r_far_map[uniq] = r_s[idx_far]
     bg_rgb_map[uniq] = rgb_s[idx_far]
@@ -244,20 +249,25 @@ def apply_3d_hole_fill(
         den = gaussian_filter(w, sigma=sigma, mode=("nearest", "wrap"))
         return np.where(den > 1e-6, num / np.maximum(den, 1e-6), 0.0)
 
-    r_far_filled = smooth_fill_2d(r_far_2d, valid_2d, sigma=(2.0, 2.0))
-    r_near_filled = smooth_fill_2d(r_near_2d, valid_2d, sigma=(1.5, 1.5))
+    # Use log-depth smoothing so 300m sky and 5m buildings blend cleanly without pulling sky forward!
+    log_r_far = np.where(valid_2d, np.log(np.maximum(r_far_2d, 0.3)), 0.0).astype(np.float32)
+    r_far_filled = np.exp(smooth_fill_2d(log_r_far, valid_2d, sigma=(1.2, 1.2)))
+    log_r_near = np.where(valid_2d, np.log(np.maximum(r_near_2d, 0.3)), 0.0).astype(np.float32)
+    r_near_filled = np.exp(smooth_fill_2d(log_r_near, valid_2d, sigma=(1.2, 1.2)))
     bg_rgb_filled = np.stack([
-        smooth_fill_2d(bg_rgb_2d[:, :, c], valid_2d, sigma=(1.5, 1.5)) for c in range(3)
+        smooth_fill_2d(bg_rgb_2d[:, :, c], valid_2d, sigma=(1.2, 1.2)) for c in range(3)
     ], axis=-1)
 
-    local_max_far = maximum_filter(r_far_filled, size=(15, 15), mode=("nearest", "wrap"))
-    bg_depth_behind = gaussian_filter(local_max_far, sigma=(4.0, 4.0), mode=("nearest", "wrap"))
+    # Strictly place fill layers BEHIND the farthest local depth (never in front of sky/mountains/buildings!)
+    local_max_far = maximum_filter(r_far_filled, size=(11, 11), mode=("nearest", "wrap"))
+    bg_depth_behind = np.maximum(r_far_filled * 1.08, np.exp(gaussian_filter(np.log(np.maximum(local_max_far, 0.5)), sigma=(3.0, 3.0), mode=("nearest", "wrap"))) * 1.05)
 
-    bg_weight = np.clip((r_far_filled - r_near_filled + 0.25), 0.05, 5.0) * (r_far_filled ** 2)
+    # Weight background color by log-distance (keeps sky/distant colors clean without blowing up float32)
+    bg_weight = np.clip(np.log1p(r_far_filled), 0.2, 8.0) ** 2
     bg_color_ext = np.empty_like(bg_rgb_filled)
     for c in range(3):
-        num = gaussian_filter(bg_rgb_filled[:, :, c] * bg_weight, sigma=(6.0, 6.0), mode=("nearest", "wrap"))
-        den = gaussian_filter(bg_weight, sigma=(6.0, 6.0), mode=("nearest", "wrap"))
+        num = gaussian_filter(bg_rgb_filled[:, :, c] * bg_weight, sigma=(4.0, 4.0), mode=("nearest", "wrap"))
+        den = gaussian_filter(bg_weight, sigma=(4.0, 4.0), mode=("nearest", "wrap"))
         bg_color_ext[:, :, c] = np.clip(num / np.maximum(den, 1e-6), 0.0, 1.0)
 
     u_grid = (np.arange(W_sp, dtype=np.float32) + 0.5) / W_sp
@@ -267,9 +277,9 @@ def apply_3d_hole_fill(
     LON, LAT = np.meshgrid(lon_g, lat_g)
     RAYS = np.stack([np.cos(LAT) * np.sin(LON), -np.sin(LAT), np.cos(LAT) * np.cos(LON)], axis=-1)
 
-    r_layer_a = np.maximum(bg_depth_behind * 1.04, r_far_filled + 0.12)
+    r_layer_a = np.clip(np.maximum(bg_depth_behind, r_far_filled * 1.08 + 0.15), 0.5, 1600.0)
     xyz_a = (RAYS * r_layer_a[:, :, None]).reshape(-1, 3).astype(np.float32)
-    cell_arc_a = np.clip((r_layer_a * (2.0 * math.pi / W_sp) * 1.65).reshape(-1, 1), 0.02, 0.45).astype(np.float32)
+    cell_arc_a = np.clip((r_layer_a * (2.0 * math.pi / W_sp) * 1.65).reshape(-1, 1), 0.02, 40.0).astype(np.float32)
     sc_a = np.repeat(cell_arc_a, 3, axis=1)
     q_a = np.zeros((len(xyz_a), 4), dtype=np.float32)
     q_a[:, 0] = 1.0
@@ -277,9 +287,9 @@ def apply_3d_hole_fill(
     op_a = np.full(len(xyz_a), 0.96, dtype=np.float32)
 
     W_b = W_sp // 2
-    r_b = r_layer_a[::2, ::2] * 1.28
+    r_b = np.clip(r_layer_a[::2, ::2] * 1.22, 0.8, 1900.0)
     xyz_b = (RAYS[::2, ::2] * r_b[:, :, None]).reshape(-1, 3).astype(np.float32)
-    cell_arc_b = np.clip((r_b * (2.0 * math.pi / W_b) * 1.8).reshape(-1, 1), 0.05, 0.70).astype(np.float32)
+    cell_arc_b = np.clip((r_b * (2.0 * math.pi / W_b) * 1.8).reshape(-1, 1), 0.05, 60.0).astype(np.float32)
     sc_b = np.repeat(cell_arc_b, 3, axis=1)
     q_b = np.zeros((len(xyz_b), 4), dtype=np.float32)
     q_b[:, 0] = 1.0
@@ -358,7 +368,7 @@ def refine_pano_gaussians(
 
     # Learnable 3DGS parameters initialized directly from Apple ML-SHARP
     xyz_init = torch.from_numpy(data["xyz"]).to(device=device, dtype=torch.float32)
-    sc_init = torch.log(torch.from_numpy(np.clip(data["scales"], 1e-5, 2.0)).to(device=device, dtype=torch.float32))
+    sc_init = torch.log(torch.from_numpy(np.clip(data["scales"], 1e-5, 200.0)).to(device=device, dtype=torch.float32))
     q_init = F.normalize(torch.from_numpy(data["quats"]).to(device=device, dtype=torch.float32), dim=-1)
     op_clamped = np.clip(data["opacities"], 1e-4, 1.0 - 1e-4)
     op_logit_init = torch.from_numpy(np.log(op_clamped / (1.0 - op_clamped))).to(device=device, dtype=torch.float32)
@@ -381,7 +391,7 @@ def refine_pano_gaussians(
     def eval_origin_psnr():
         psnrs = []
         with torch.no_grad():
-            sc_c = torch.exp(log_scales.clamp(min=-10.0, max=0.7))
+            sc_c = torch.exp(log_scales.clamp(min=-10.0, max=5.3))
             q_c = F.normalize(quats, dim=-1)
             op_c = torch.sigmoid(op_logits)
             col_c = colors.clamp(0.0, 1.0)
@@ -409,7 +419,7 @@ def refine_pano_gaussians(
             v = origin_views[step % n_orig]
 
         optimizer.zero_grad(set_to_none=True)
-        sc = torch.exp(log_scales.clamp(min=-10.0, max=0.7))
+        sc = torch.exp(log_scales.clamp(min=-10.0, max=5.3))
         q = F.normalize(quats, dim=-1)
         op = torch.sigmoid(op_logits)
         col = colors.clamp(0.0, 1.0)
@@ -452,13 +462,14 @@ def refine_pano_gaussians(
     t_exp = time.perf_counter()
     with torch.no_grad():
         xyz_f = means.detach().cpu().numpy().astype(np.float32)
-        sc_f = torch.exp(log_scales.detach().clamp(min=-10.0, max=0.7)).cpu().numpy().astype(np.float32)
+        sc_f = torch.exp(log_scales.detach().clamp(min=-10.0, max=5.3)).cpu().numpy().astype(np.float32)
         q_f = F.normalize(quats.detach(), dim=-1).cpu().numpy().astype(np.float32)
         op_f = torch.sigmoid(op_logits.detach()).cpu().numpy().astype(np.float32)
         rgb_f = colors.detach().clamp(0.0, 1.0).cpu().numpy().astype(np.float32)
 
     s_sorted = np.sort(sc_f, axis=-1)
-    is_needle = (s_sorted[:, 2] > 0.35) & ((s_sorted[:, 2] / np.maximum(s_sorted[:, 1], 1e-6)) > 12.0)
+    r_f = np.linalg.norm(xyz_f, axis=-1)
+    is_needle = (r_f < 25.0) & (s_sorted[:, 2] > 0.35) & ((s_sorted[:, 2] / np.maximum(s_sorted[:, 1], 1e-6)) > 12.0)
     keep = (
         (op_f >= min_opacity)
         & (~is_needle)
