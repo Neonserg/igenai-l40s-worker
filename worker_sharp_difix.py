@@ -20,6 +20,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 sys.path.insert(0, "/app/vendor/Difix3D/src")
+sys.path.insert(0, str(Path(__file__).resolve().parent / "algorithms"))
 
 import numpy as np
 import psutil
@@ -27,6 +28,7 @@ import torch
 import torch.nn.functional as F
 from PIL import Image
 from scipy.spatial.transform import Rotation
+import realesrgan_minimal
 
 import diffusers.loaders
 if not hasattr(diffusers.loaders, "FromOriginalVAEMixin"):
@@ -141,7 +143,17 @@ LOCK = threading.Lock()
 STATE = {
     "sharp": None,
     "difix": None,
+    "esrgan": None,
 }
+
+
+def ensure_esrgan():
+    if STATE["esrgan"] is None:
+        t0 = time.perf_counter()
+        print(f"[worker_sharp] Loading RealESRGAN_x4plus onto {DEV}...", flush=True)
+        STATE["esrgan"] = realesrgan_minimal.load_realesrgan_x4(MODELS_DIR, device=DEV)
+        print(f"[worker_sharp] RealESRGAN_x4plus ready in {time.perf_counter() - t0:.2f}s | VRAM={get_vram_gb()}", flush=True)
+    return STATE["esrgan"]
 
 
 def get_vram_gb():
@@ -753,6 +765,245 @@ class Handler(BaseHTTPRequestHandler):
                             resp["chunk_bytes"] = chunk_bytes
                             resp["num_chunks"] = num_chunks
                             resp["chunk_0_b64"] = base64.b64encode(gz[:chunk_bytes]).decode("ascii")
+                self._send(200, resp)
+                return
+
+            if self.path == "/sharp_pano_init":
+                # Stage 1 of sharp_pano_ultra: 4x RealESRGAN upscale -> 10-face ring8 SHARP -> feathering + floater filter -> save to work_dir
+                image_b64 = body["image_b64"]
+                work_dir = Path(body["work_dir"])
+                work_dir.mkdir(parents=True, exist_ok=True)
+                do_upscale = bool(body.get("upscale_4x", True))
+                face_size = int(body.get("face_size", 1024))
+                face_fov_deg = float(body.get("face_fov_deg", 96.0))
+                pole_fov_deg = float(body.get("pole_fov_deg", 104.0))
+                align_scales = bool(body.get("align_scales", True))
+                min_opacity = float(body.get("min_opacity", 0.01))
+
+                with LOCK:
+                    t_req = time.perf_counter()
+                    if DEV == "cuda":
+                        torch.cuda.reset_peak_memory_stats()
+                    res_before = get_system_resources()
+
+                    pano_pil = decode_pil(image_b64)
+                    orig_w, orig_h = pano_pil.size
+                    pano_np = np.asarray(pano_pil, dtype=np.uint8)
+
+                    # 1a. Optional 4x RealESRGAN AI Upscale (with 360-deg wrap padding)
+                    esrgan_load_s = 0.0
+                    upscale_ms = 0.0
+                    if do_upscale and orig_w <= 2048:
+                        t_el = time.perf_counter()
+                        esr = ensure_esrgan()
+                        esrgan_load_s = round(time.perf_counter() - t_el, 3)
+                        if DEV == "cuda":
+                            torch.cuda.synchronize()
+                        t_up = time.perf_counter()
+                        pano_np = realesrgan_minimal.upscale_panorama_4x(esr, pano_np, device=DEV, tile=512, tile_pad=32)
+                        if DEV == "cuda":
+                            torch.cuda.synchronize()
+                        upscale_ms = round((time.perf_counter() - t_up) * 1000.0, 1)
+                    up_h, up_w = pano_np.shape[:2]
+
+                    # 1b. Load SHARP & project to 10 ring8 faces
+                    t_sl = time.perf_counter()
+                    predictor = ensure_sharp()
+                    sharp_load_s = round(time.perf_counter() - t_sl, 3)
+
+                    t_proj = time.perf_counter()
+                    face_specs = build_pano_faces(layout="ring8", face_fov_deg=face_fov_deg, pole_fov_deg=pole_fov_deg)
+                    faces = equirect_to_perspective_faces(pano_np, face_specs, face_size=face_size)
+                    if DEV == "cuda":
+                        torch.cuda.synchronize()
+                    proj_ms = round((time.perf_counter() - t_proj) * 1000.0, 1)
+
+                    # Save crisp 4K-derived perspective face images + metadata for gsplat & Difix3D+
+                    faces_meta = []
+                    face_records = []
+                    per_face_ms = {}
+                    raw_total = 0
+                    t_inf = time.perf_counter()
+                    for idx, (fname, fkind, r_c2w, f_px, face_np) in enumerate(faces):
+                        fpath = work_dir / f"face_{idx:02d}_{fname}.png"
+                        Image.fromarray(face_np).save(fpath)
+                        faces_meta.append({
+                            "name": fname,
+                            "kind": fkind,
+                            "image_path": str(fpath),
+                            "r_c2w": r_c2w.tolist(),
+                            "f_px": float(f_px),
+                            "size": face_size,
+                        })
+
+                        if DEV == "cuda":
+                            torch.cuda.synchronize()
+                        tf = time.perf_counter()
+                        g = predict_image(predictor, face_np, f_px, torch.device(DEV))
+                        if DEV == "cuda":
+                            torch.cuda.synchronize()
+                        per_face_ms[fname] = round((time.perf_counter() - tf) * 1000.0, 1)
+
+                        xyz_cam = g.mean_vectors.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+                        sc = g.singular_values.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+                        q = g.quaternions.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+                        rgb_srgb = sharp_cs.linearRGB2sRGB(g.colors.flatten(0, 1)).detach().cpu().numpy().astype(np.float32)
+                        op = g.opacities.flatten(0, 1).detach().cpu().numpy().astype(np.float32)
+                        raw_total += len(xyz_cam)
+                        face_records.append({
+                            "name": fname,
+                            "kind": fkind,
+                            "r_c2w": r_c2w,
+                            "xyz_cam": xyz_cam,
+                            "scales": sc,
+                            "quats": q,
+                            "rgb": rgb_srgb,
+                            "opacities": op,
+                        })
+                    total_inf_ms = round((time.perf_counter() - t_inf) * 1000.0, 1)
+                    peak_vram_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if DEV == "cuda" else 0.0
+
+                    # 1c. Global scale alignment + spherical wedge clipping with 2-deg opacity feathering + floater filter
+                    t_merge = time.perf_counter()
+                    scale_factors = align_face_scales(face_records) if align_scales else [1.0] * len(face_records)
+                    face_scale_map = {rec["name"]: s for rec, s in zip(face_records, scale_factors)}
+
+                    all_xyz, all_sc, all_q, all_rgb, all_op = [], [], [], [], []
+                    yaw_inner, yaw_outer = math.radians(22.0), math.radians(24.0)
+                    lat_inner, lat_outer = math.radians(44.0), math.radians(46.0)
+                    pole_inner, pole_outer = math.radians(46.0), math.radians(44.0)
+
+                    for rec, sf in zip(face_records, scale_factors):
+                        xyz_c = rec["xyz_cam"]
+                        x, y, z = xyz_c[:, 0], xyz_c[:, 1], xyz_c[:, 2]
+                        fkind = rec["kind"]
+                        if fkind == "horiz":
+                            yaw_abs = np.abs(np.arctan2(x, z))
+                            lat_abs = np.abs(np.arctan2(-y, np.sqrt(x * x + z * z)))
+                            in_f = (z > 0.1) & (yaw_abs <= yaw_outer) & (lat_abs <= lat_outer)
+                            # Smooth 2-degree feathering at overlap border
+                            wy = np.clip((yaw_outer - yaw_abs[in_f]) / max(yaw_outer - yaw_inner, 1e-6), 0.25, 1.0)
+                            wl = np.clip((lat_outer - lat_abs[in_f]) / max(lat_outer - lat_inner, 1e-6), 0.25, 1.0)
+                            feather = np.minimum(wy, wl).astype(np.float32)
+                        else:
+                            abs_lat = np.arctan2(z, np.sqrt(x * x + y * y))
+                            in_f = (z > 0.1) & (abs_lat >= pole_outer)
+                            feather = np.clip((abs_lat[in_f] - pole_outer) / max(pole_inner - pole_outer, 1e-6), 0.25, 1.0).astype(np.float32)
+
+                        xyz_c = xyz_c[in_f] * sf
+                        sc = rec["scales"][in_f] * sf
+                        q = rec["quats"][in_f]
+                        rgb = rec["rgb"][in_f]
+                        op = rec["opacities"][in_f] * feather
+
+                        # Filter stretched depth-edge needles & near-camera halo floaters
+                        s_sorted = np.sort(sc, axis=-1)
+                        r_dist = np.linalg.norm(xyz_c, axis=-1)
+                        is_needle = (s_sorted[:, 2] > 0.35) & ((s_sorted[:, 2] / np.maximum(s_sorted[:, 1], 1e-6)) > 12.0)
+                        is_near_halo = (r_dist < 1.2) & (s_sorted[:, 2] > 0.18) & (op < 0.35)
+                        good = (op >= min_opacity) & (~is_needle) & (~is_near_halo)
+
+                        xyz_c, sc, q, rgb, op = xyz_c[good], sc[good], q[good], rgb[good], op[good]
+
+                        r_c2w = rec["r_c2w"]
+                        xyz_w = xyz_c @ r_c2w.T
+                        q_xyzw = Rotation.from_matrix(r_c2w).as_quat()
+                        q_c2w_wxyz = np.array([q_xyzw[3], q_xyzw[0], q_xyzw[1], q_xyzw[2]], dtype=np.float32)
+                        q_w = quat_mul_wxyz(q_c2w_wxyz, q)
+
+                        all_xyz.append(xyz_w)
+                        all_sc.append(sc)
+                        all_q.append(q_w)
+                        all_rgb.append(rgb)
+                        all_op.append(op)
+
+                    merged_xyz = np.concatenate(all_xyz, axis=0)
+                    merged_sc = np.concatenate(all_sc, axis=0)
+                    merged_q = np.concatenate(all_q, axis=0)
+                    merged_rgb = np.concatenate(all_rgb, axis=0)
+                    merged_op = np.concatenate(all_op, axis=0)
+
+                    np.savez(
+                        work_dir / "init_gaussians.npz",
+                        xyz=merged_xyz,
+                        scales=merged_sc,
+                        quats=merged_q,
+                        rgb=merged_rgb,
+                        opacities=merged_op,
+                    )
+                    (work_dir / "faces_meta.json").write_text(json.dumps({"faces": faces_meta}, indent=2), encoding="utf-8")
+                    merge_ms = round((time.perf_counter() - t_merge) * 1000.0, 1)
+
+                    if DEV == "cuda":
+                        torch.cuda.empty_cache()
+
+                    resp = {
+                        "ok": True,
+                        "orig_size": [orig_w, orig_h],
+                        "upscaled_size": [up_w, up_h],
+                        "esrgan_load_s": esrgan_load_s,
+                        "sharp_load_s": sharp_load_s,
+                        "upscale_ms": upscale_ms,
+                        "equirect_to_faces_ms": proj_ms,
+                        "sharp_inference_total_ms": total_inf_ms,
+                        "sharp_per_face_ms": per_face_ms,
+                        "align_filter_save_ms": merge_ms,
+                        "face_scales": face_scale_map,
+                        "raw_gaussians": raw_total,
+                        "filtered_gaussians": int(len(merged_xyz)),
+                        "peak_vram_gb": peak_vram_gb,
+                        "wall_s": round(time.perf_counter() - t_req, 3),
+                        "resources_before": res_before,
+                        "resources_after": get_system_resources(),
+                    }
+                self._send(200, resp)
+                return
+
+            if self.path == "/difix_dir":
+                # Stage 3 of sharp_pano_ultra: run Difix3D+ on novel parallax renders saved in work_dir
+                work_dir = Path(body["work_dir"])
+                prompt = body.get("prompt", "remove degradation")
+                timestep = int(body.get("timestep", 199))
+                novel_meta = json.loads((work_dir / "novel_meta.json").read_text(encoding="utf-8"))["novels"]
+
+                with LOCK:
+                    t_req = time.perf_counter()
+                    if DEV == "cuda":
+                        torch.cuda.reset_peak_memory_stats()
+                    t_l0 = time.perf_counter()
+                    pipe = ensure_difix()
+                    load_s = round(time.perf_counter() - t_l0, 3)
+
+                    t_inf = time.perf_counter()
+                    for nv in novel_meta:
+                        inp_img = Image.open(nv["novel_path"]).convert("RGB")
+                        ref_img = Image.open(nv["ref_path"]).convert("RGB").resize(inp_img.size, Image.Resampling.LANCZOS)
+                        with torch.inference_mode():
+                            out_img = pipe(
+                                prompt,
+                                image=inp_img,
+                                ref_image=ref_img,
+                                num_inference_steps=1,
+                                timesteps=[timestep],
+                                guidance_scale=0.0,
+                            ).images[0]
+                        out_img.save(nv["fixed_path"])
+                    if DEV == "cuda":
+                        torch.cuda.synchronize()
+                    inf_ms = round((time.perf_counter() - t_inf) * 1000.0, 1)
+                    peak_vram_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if DEV == "cuda" else 0.0
+                    if DEV == "cuda":
+                        torch.cuda.empty_cache()
+
+                    resp = {
+                        "ok": True,
+                        "count": len(novel_meta),
+                        "difix_load_s": load_s,
+                        "difix_inference_ms": inf_ms,
+                        "avg_ms": round(inf_ms / max(len(novel_meta), 1), 1),
+                        "peak_vram_gb": peak_vram_gb,
+                        "wall_s": round(time.perf_counter() - t_req, 3),
+                    }
                 self._send(200, resp)
                 return
 

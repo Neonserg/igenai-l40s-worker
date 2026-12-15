@@ -13,9 +13,12 @@ Actions supported in job["input"]["action"]:
 """
 import base64
 import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 
 import requests
@@ -178,16 +181,113 @@ def handler(job):
         res["gpu"] = gpu_info()
         return res
 
+    if action == "sharp_pano_ultra":
+        # Full 4-stage ultra quality 360-deg panorama pipeline on L40S:
+        #   1. RealESRGAN 4x AI upscale -> 10-face ring8 Apple ML-SHARP -> feathering + floater filter
+        #   2. gsplat 1.5.3 renders 8 off-center parallax views
+        #   3. NVIDIA Difix3D+ repairs disocclusions/halos on the 8 parallax views
+        #   4. gsplat 1.5.3 fine-tunes all ~4M Gaussians on 10x 4K origin + 8x Difix views -> Niantic SPZ v2
+        work_dir = Path(tempfile.mkdtemp(prefix="pano_ultra_"))
+        try:
+            export_id = uuid.uuid4().hex
+            exports_dir = VOLUME_ROOT / "exports"
+            exports_dir.mkdir(parents=True, exist_ok=True)
+            out_spz_path = exports_dir / f"{export_id}.spz"
+
+            # Stage 1: RealESRGAN 4x + Apple ML-SHARP (10 faces)
+            s1 = forward_json(SHARP_URL, "/sharp_pano_init", {
+                "image_b64": inp["image_b64"],
+                "work_dir": str(work_dir),
+                "upscale_4x": bool(inp.get("upscale_4x", True)),
+                "face_size": int(inp.get("face_size", 1024)),
+                "face_fov_deg": float(inp.get("face_fov_deg", 96.0)),
+                "pole_fov_deg": float(inp.get("pole_fov_deg", 104.0)),
+                "align_scales": bool(inp.get("align_scales", True)),
+                "min_opacity": float(inp.get("min_opacity", 0.01)),
+            }, timeout=300)
+            if not s1.get("ok"):
+                return {"ok": False, "stage": "1_sharp_init", "details": s1, "gpu": gpu_info()}
+
+            # Stage 2: gsplat renders 8 shifted parallax views
+            use_difix = bool(inp.get("use_difix", True))
+            s2 = None
+            s3 = None
+            if use_difix:
+                s2 = forward_json(V2_URL, "/pano_gsplat_render_novel", {
+                    "work_dir": str(work_dir),
+                    "shift_m": float(inp.get("shift_m", 0.30)),
+                    "novel_size": int(inp.get("novel_size", 768)),
+                }, timeout=120)
+                if not s2.get("ok"):
+                    return {"ok": False, "stage": "2_gsplat_novel", "s1": s1, "details": s2, "gpu": gpu_info()}
+
+                # Stage 3: Difix3D+ repairs disocclusions on the 8 shifted views
+                s3 = forward_json(SHARP_URL, "/difix_dir", {
+                    "work_dir": str(work_dir),
+                    "prompt": inp.get("difix_prompt", "remove degradation"),
+                    "timestep": int(inp.get("difix_timestep", 199)),
+                }, timeout=300)
+                if not s3.get("ok"):
+                    return {"ok": False, "stage": "3_difix", "s1": s1, "s2": s2, "details": s3, "gpu": gpu_info()}
+
+            # Stage 4: gsplat 1.5.3 fine-tuning + Niantic SPZ v2 export (ALL surviving Gaussians!)
+            s4 = forward_json(V2_URL, "/pano_gsplat_refine", {
+                "work_dir": str(work_dir),
+                "out_spz_path": str(out_spz_path),
+                "refine_steps": int(inp.get("refine_steps", 300)),
+                "novel_weight": float(inp.get("novel_weight", 0.35)),
+                "min_opacity": float(inp.get("min_opacity", 0.008)),
+            }, timeout=360)
+            if not s4.get("ok"):
+                return {"ok": False, "stage": "4_gsplat_refine", "s1": s1, "s2": s2, "s3": s3, "details": s4, "gpu": gpu_info()}
+
+            return_spz = bool(inp.get("return_spz", True))
+            chunk_bytes = int(inp.get("chunk_bytes", 10_000_000))
+            spz_bytes = out_spz_path.stat().st_size
+
+            resp = {
+                "ok": True,
+                "action": "sharp_pano_ultra",
+                "wall_s": round(time.perf_counter() - t0, 3),
+                "spz_bytes": spz_bytes,
+                "stage1_esrgan_sharp": s1,
+                "stage2_gsplat_novel": s2,
+                "stage3_difix": s3,
+                "stage4_gsplat_refine": s4,
+                "gpu": gpu_info(),
+            }
+            if return_spz:
+                if spz_bytes <= 13_000_000:
+                    resp["spz_b64"] = base64.b64encode(out_spz_path.read_bytes()).decode("ascii")
+                    out_spz_path.unlink(missing_ok=True)
+                else:
+                    num_chunks = (spz_bytes + chunk_bytes - 1) // chunk_bytes
+                    with out_spz_path.open("rb") as f:
+                        c0 = f.read(chunk_bytes)
+                    resp["export_id"] = export_id
+                    resp["export_ext"] = "spz"
+                    resp["chunk_bytes"] = chunk_bytes
+                    resp["num_chunks"] = num_chunks
+                    resp["chunk_0_b64"] = base64.b64encode(c0).decode("ascii")
+            else:
+                out_spz_path.unlink(missing_ok=True)
+            return resp
+        finally:
+            shutil.rmtree(work_dir, ignore_errors=True)
+
     if action == "fetch_chunk":
         export_id = str(inp.get("export_id", ""))
         if not export_id or not export_id.isalnum():
             return {"ok": False, "error": "Invalid export_id"}
+        ext = str(inp.get("ext", "splat.gz"))
+        if ext not in ("splat.gz", "spz"):
+            return {"ok": False, "error": "Invalid ext"}
         idx = int(inp.get("chunk_index", 0))
         chunk_bytes = int(inp.get("chunk_bytes", 10_000_000))
         cleanup = bool(inp.get("cleanup", False))
-        p = VOLUME_ROOT / "exports" / f"{export_id}.splat.gz"
+        p = VOLUME_ROOT / "exports" / f"{export_id}.{ext}"
         if not p.exists():
-            return {"ok": False, "error": f"Export {export_id} not found"}
+            return {"ok": False, "error": f"Export {export_id}.{ext} not found"}
         total_bytes = p.stat().st_size
         offset = idx * chunk_bytes
         with p.open("rb") as f:

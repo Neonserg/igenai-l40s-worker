@@ -260,6 +260,40 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, resp)
                 return
 
+            if self.path == "/pano_gsplat_render_novel":
+                import pano_gsplat_refine as pgr
+                work_dir = Path(body["work_dir"])
+                shift_m = float(body.get("shift_m", 0.30))
+                novel_size = int(body.get("novel_size", 768))
+                with LOCK:
+                    res = pgr.render_novel_parallax_views(
+                        work_dir=work_dir,
+                        shift_m=shift_m,
+                        novel_size=novel_size,
+                        device=DEV,
+                    )
+                self._send(200, res)
+                return
+
+            if self.path == "/pano_gsplat_refine":
+                import pano_gsplat_refine as pgr
+                work_dir = Path(body["work_dir"])
+                out_spz_path = Path(body["out_spz_path"])
+                refine_steps = int(body.get("refine_steps", 300))
+                novel_weight = float(body.get("novel_weight", 0.35))
+                min_opacity = float(body.get("min_opacity", 0.008))
+                with LOCK:
+                    res = pgr.refine_pano_gaussians(
+                        work_dir=work_dir,
+                        out_spz_path=out_spz_path,
+                        refine_steps=refine_steps,
+                        novel_weight=novel_weight,
+                        min_opacity=min_opacity,
+                        device=DEV,
+                    )
+                self._send(200, res)
+                return
+
             self._send(404, {"error": f"Unknown path {self.path}"})
         except Exception as e:
             traceback.print_exc()
