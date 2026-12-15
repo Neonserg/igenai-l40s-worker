@@ -125,6 +125,7 @@ def run_vggt_poses_and_depth(
 def run_colmap_poses_and_points(
     frame_paths: list[Path],
     work_dir: Path,
+    recover_missing: bool = False,
 ) -> dict[str, Any]:
     """Run pycolmap SIFT + exhaustive matching + incremental SfM (360° loop-closing BA)
     with CPU-safe extraction and automatic SLERP+LERP recovery for any unregistered frames.
@@ -210,12 +211,14 @@ def run_colmap_poses_and_points(
     if len(reg_by_idx) < 4:
         raise RuntimeError(f"COLMAP registered too few frames: {len(reg_by_idx)}/{n_total}")
 
-    # Recover any unregistered frames via SLERP (rotation) + LERP (camera center) between nearest registered neighbors
+    # Keep only genuinely COLMAP-registered frames by default (sub-pixel BA accuracy, zero SLERP distortion)
     reg_indices = sorted(reg_by_idx.keys())
     extrinsics = []
     intrinsics = []
+    out_frame_paths = []
     pose_opt_mask = []
     recovered_indices = []
+    missing_indices = [i for i in range(n_total) if i not in reg_by_idx]
 
     def _w2c_to_c2w_rt(E_w2c: np.ndarray):
         R_c2w = E_w2c[:3, :3].T
@@ -227,8 +230,9 @@ def run_colmap_poses_and_points(
             E, K = reg_by_idx[i]
             extrinsics.append(E)
             intrinsics.append(K)
+            out_frame_paths.append(frame_paths[i])
             pose_opt_mask.append(False)
-        else:
+        elif recover_missing:
             # Find nearest registered frame before and after (circular wrap for 360° loops)
             prev_cands = [r for r in reg_indices if r < i]
             next_cands = [r for r in reg_indices if r > i]
@@ -255,6 +259,7 @@ def run_colmap_poses_and_points(
             E_rec[:3, 3] = (-Rm.T @ Cm).astype(np.float32)
             extrinsics.append(E_rec)
             intrinsics.append(shared_K.copy())
+            out_frame_paths.append(frame_paths[i])
             pose_opt_mask.append(True)
             recovered_indices.append(i)
 
@@ -321,13 +326,13 @@ def run_colmap_poses_and_points(
         "init_rgb": rgb,
         "init_radii": radii,
         "pose_sec": round(dt, 2),
-        "frame_paths": list(frame_paths),
-        "pose_opt_mask": pose_opt_mask,
+        "frame_paths": out_frame_paths,
+        "pose_opt_mask": pose_opt_mask if recovered_indices else None,
         "extra_stats": {
             "pose_backend": "colmap",
             "colmap_registered": len(reg_by_idx),
             "colmap_recovered": len(recovered_indices),
-            "colmap_recovered_indices": recovered_indices,
+            "colmap_missing_indices": missing_indices,
             "colmap_total": n_total,
             "colmap_points": int(len(pts)),
         },
