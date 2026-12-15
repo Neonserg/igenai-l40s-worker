@@ -251,11 +251,11 @@ def refine_pano_gaussians(
     colors = torch.nn.Parameter(rgb_init)
 
     optimizer = torch.optim.Adam([
-        {"params": [means], "lr": 2.5e-4},       # small LR preserves SHARP's metric 3D structure
-        {"params": [log_scales], "lr": 3.0e-3},
-        {"params": [quats], "lr": 1.0e-3},
-        {"params": [op_logits], "lr": 2.0e-2},
-        {"params": [colors], "lr": 8.0e-3},
+        {"params": [means], "lr": 2.0e-5},       # gentle polish: preserves SHARP's 35+ dB metric geometry
+        {"params": [log_scales], "lr": 3.0e-4},
+        {"params": [quats], "lr": 1.0e-4},
+        {"params": [op_logits], "lr": 1.0e-3},
+        {"params": [colors], "lr": 3.0e-4},
     ])
 
     def eval_origin_psnr():
@@ -280,10 +280,11 @@ def refine_pano_gaussians(
     t_opt = time.perf_counter()
     n_orig = len(origin_views)
     n_nov = len(novel_views)
+    all_params = [means, log_scales, quats, op_logits, colors]
     for step in range(refine_steps):
-        # 75% origin 4K views, 25% Difix3D+ parallax views
-        if n_nov > 0 and (step % 4 == 3):
-            v = novel_views[(step // 4) % n_nov]
+        # 80% crisp 4K origin views, 20% Difix3D+ parallax views
+        if n_nov > 0 and (step % 5 == 4):
+            v = novel_views[(step // 5) % n_nov]
         else:
             v = origin_views[step % n_orig]
 
@@ -302,16 +303,28 @@ def refine_pano_gaussians(
         gt = v["gt"]
         l1 = F.l1_loss(pred, gt)
         ssim_l = _ssim_loss(pred.permute(2, 0, 1).unsqueeze(0), gt.permute(2, 0, 1).unsqueeze(0))
-        # Gentle scale regularization to suppress giant floaters/halos
-        scale_reg = 0.005 * F.relu(sc.max(dim=-1).values - 0.14).mean()
+        scale_reg = 0.002 * F.relu(sc.max(dim=-1).values - 0.14).mean()
         loss = v["weight"] * (0.8 * l1 + 0.2 * ssim_l) + scale_reg
         loss.backward()
+        torch.nn.utils.clip_grad_norm_(all_params, max_norm=0.1)
         optimizer.step()
 
     if device == "cuda":
         torch.cuda.synchronize()
     opt_ms = round((time.perf_counter() - t_opt) * 1000.0, 1)
     psnr_after = eval_origin_psnr()
+
+    # Safety guard: if optimization degraded quality vs SHARP's 35+ dB init, revert to init
+    reverted = False
+    if psnr_after < psnr_before - 0.5:
+        reverted = True
+        with torch.no_grad():
+            means.copy_(torch.from_numpy(data["xyz"]).to(device=device, dtype=torch.float32))
+            log_scales.copy_(torch.log(torch.from_numpy(np.clip(data["scales"], 1e-5, 2.0)).to(device=device, dtype=torch.float32)))
+            quats.copy_(F.normalize(torch.from_numpy(data["quats"]).to(device=device, dtype=torch.float32), dim=-1))
+            op_logits.copy_(torch.from_numpy(np.log(op_clamped / (1.0 - op_clamped))).to(device=device, dtype=torch.float32))
+            colors.copy_(torch.from_numpy(np.clip(data["rgb"], 0.0, 1.0)).to(device=device, dtype=torch.float32))
+        psnr_after = eval_origin_psnr()
 
     peak_vram_gb = round(torch.cuda.max_memory_allocated() / 1e9, 3) if device == "cuda" else 0.0
 
@@ -348,6 +361,7 @@ def refine_pano_gaussians(
         "novel_views": n_nov,
         "psnr_before_db": psnr_before,
         "psnr_after_db": psnr_after,
+        "reverted_to_init": reverted,
         "input_gaussians": int(len(data["xyz"])),
         "exported_gaussians": num_exported,
         "spz_bytes": spz_bytes,
