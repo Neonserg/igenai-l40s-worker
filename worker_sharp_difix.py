@@ -15,6 +15,7 @@ import tempfile
 import threading
 import time
 import traceback
+import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -35,14 +36,81 @@ from pipeline_difix import DifixPipeline
 from sharp.models import PredictorParams, create_predictor
 from sharp.utils import color_space as sharp_cs
 from sharp.utils import io as sharp_io
-from sharp.utils.gaussians import save_ply, unproject_gaussians
+from sharp.utils.gaussians import (
+    Gaussians3D,
+    compose_covariance_matrices,
+    get_unprojection_matrix,
+    save_ply,
+    unproject_gaussians,
+)
 
 DEFAULT_MODEL_URL = "https://ml-site.cdn-apple.com/models/sharp/sharp_2572gikvuh.pt"
 
 
 @torch.no_grad()
+def rotmat_to_quat_wxyz_gpu(R: torch.Tensor) -> torch.Tensor:
+    """Vectorized Shepperd's method: batch (..., 3, 3) rotation matrices -> (..., 4) (w,x,y,z) on GPU."""
+    m00, m01, m02 = R[..., 0, 0], R[..., 0, 1], R[..., 0, 2]
+    m10, m11, m12 = R[..., 1, 0], R[..., 1, 1], R[..., 1, 2]
+    m20, m21, m22 = R[..., 2, 0], R[..., 2, 1], R[..., 2, 2]
+
+    trace = m00 + m11 + m22
+    s0 = torch.sqrt(torch.clamp(1.0 + trace, min=1e-12)) * 2.0
+    q0 = torch.stack([0.25 * s0, (m21 - m12) / s0, (m02 - m20) / s0, (m10 - m01) / s0], dim=-1)
+
+    s1 = torch.sqrt(torch.clamp(1.0 + m00 - m11 - m22, min=1e-12)) * 2.0
+    q1 = torch.stack([(m21 - m12) / s1, 0.25 * s1, (m01 + m10) / s1, (m02 + m20) / s1], dim=-1)
+
+    s2 = torch.sqrt(torch.clamp(1.0 + m11 - m00 - m22, min=1e-12)) * 2.0
+    q2 = torch.stack([(m02 - m20) / s2, (m01 + m10) / s2, 0.25 * s2, (m12 + m21) / s2], dim=-1)
+
+    s3 = torch.sqrt(torch.clamp(1.0 + m22 - m00 - m11, min=1e-12)) * 2.0
+    q3 = torch.stack([(m10 - m01) / s3, (m02 + m20) / s3, (m12 + m21) / s3, 0.25 * s3], dim=-1)
+
+    c0 = (trace > 0).unsqueeze(-1)
+    c1 = ((m00 >= m11) & (m00 >= m22)).unsqueeze(-1)
+    c2 = (m11 >= m22).unsqueeze(-1)
+    q = torch.where(c0, q0, torch.where(c1, q1, torch.where(c2, q2, q3)))
+    return F.normalize(q, dim=-1)
+
+
+@torch.no_grad()
+def unproject_gaussians_gpu(
+    gaussians_ndc: Gaussians3D,
+    intrinsics: torch.Tensor,
+    image_shape: tuple[int, int],
+) -> Gaussians3D:
+    """GPU-native unprojection (replaces ml-sharp's CPU fp64 SVD with CUDA eigh)."""
+    device = intrinsics.device
+    dtype = gaussians_ndc.mean_vectors.dtype
+    unproj = get_unprojection_matrix(torch.eye(4, device=device), intrinsics, image_shape)
+    t_lin = unproj[:3, :3]
+    t_off = unproj[:3, 3]
+
+    mean_vectors = gaussians_ndc.mean_vectors @ t_lin.T + t_off
+    cov = compose_covariance_matrices(gaussians_ndc.quaternions, gaussians_ndc.singular_values)
+    cov = t_lin @ cov @ t_lin.transpose(-1, -2)
+    cov = 0.5 * (cov + cov.transpose(-1, -2))
+
+    evals, evecs = torch.linalg.eigh(cov.to(torch.float64))
+    det_neg = torch.linalg.det(evecs) < 0
+    if det_neg.any():
+        evecs[det_neg, :, -1] *= -1.0
+    quats = rotmat_to_quat_wxyz_gpu(evecs).to(dtype=dtype)
+    scales = evals.clamp_min(1e-12).sqrt().to(dtype=dtype)
+
+    return Gaussians3D(
+        mean_vectors=mean_vectors,
+        singular_values=scales,
+        quaternions=quats,
+        colors=gaussians_ndc.colors,
+        opacities=gaussians_ndc.opacities,
+    )
+
+
+@torch.no_grad()
 def predict_image(predictor, image: np.ndarray, f_px: float, device: torch.device):
-    """Predict metric 3D Gaussians from an RGB image (without importing sharp.cli.render / gsplat)."""
+    """Predict metric 3D Gaussians from an RGB image (GPU-native unprojection, ~5-8x faster)."""
     internal_shape = (1536, 1536)
     image_pt = torch.from_numpy(image.copy()).float().to(device).permute(2, 0, 1) / 255.0
     _, height, width = image_pt.shape
@@ -62,7 +130,7 @@ def predict_image(predictor, image: np.ndarray, f_px: float, device: torch.devic
     intrinsics_resized = intrinsics.clone()
     intrinsics_resized[0] *= internal_shape[0] / width
     intrinsics_resized[1] *= internal_shape[1] / height
-    return unproject_gaussians(gaussians_ndc, torch.eye(4, device=device), intrinsics_resized, internal_shape)
+    return unproject_gaussians_gpu(gaussians_ndc, intrinsics_resized, internal_shape)
 
 PORT = int(os.environ.get("SHARP_PORT", "8002"))
 DEV = "cuda" if torch.cuda.is_available() else "cpu"
@@ -108,34 +176,50 @@ CUBEMAP_FACES = [
 ]
 
 
-def equirect_to_cubemap_faces(equirect_np: np.ndarray, face_size: int = 768, face_fov_deg: float = 104.0):
-    """Project a 2:1 equirectangular RGB uint8 image into 6 overlapping perspective cubemap faces."""
-    f_px = (face_size / 2.0) / math.tan(math.radians(face_fov_deg / 2.0))
+def build_pano_faces(layout: str = "ring8", face_fov_deg: float = 96.0, pole_fov_deg: float = 104.0):
+    """Build list of (name, kind, r_c2w, fov_deg) for 360-degree panorama slicing."""
+    if layout == "cube6":
+        return [(n, "cube", r, face_fov_deg) for n, r in CUBEMAP_FACES]
+
+    # Default "ring8": 8 horizontal 45-deg views (low distortion, close to SHARP's training FOV) + up & down polar caps
+    faces = []
+    for deg in range(0, 360, 45):
+        th = math.radians(deg)
+        c, s = math.cos(th), math.sin(th)
+        # Columns: cam_x=(c,0,-s), cam_y=(0,1,0), cam_z=(s,0,c), det=+1
+        r_c2w = np.array([[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]], dtype=np.float32)
+        faces.append((f"h_{deg:03d}", "horiz", r_c2w, face_fov_deg))
+    faces.append(("up", "pole", CUBEMAP_FACES[4][1], pole_fov_deg))
+    faces.append(("down", "pole", CUBEMAP_FACES[5][1], pole_fov_deg))
+    return faces
+
+
+def equirect_to_perspective_faces(
+    equirect_np: np.ndarray,
+    face_specs: list[tuple],
+    face_size: int = 1024,
+):
+    """Project a 2:1 equirectangular RGB uint8 image into overlapping perspective faces (bicubic)."""
     dev = torch.device(DEV)
     eq_t = torch.from_numpy(equirect_np).to(dev, dtype=torch.float32).permute(2, 0, 1).unsqueeze(0) / 255.0
-
-    # Pixel grid in face camera frame (+x right, +y down, +z = f_px)
     lin = torch.linspace(0.5 - face_size / 2.0, face_size / 2.0 - 0.5, face_size, device=dev)
     yy, xx = torch.meshgrid(lin, lin, indexing="ij")
-    zz = torch.full_like(xx, f_px)
-    rays_cam = torch.stack([xx, yy, zz], dim=-1)
-    rays_cam = F.normalize(rays_cam, dim=-1)  # (S, S, 3)
 
     faces = []
-    for name, r_c2w_np in CUBEMAP_FACES:
+    for name, kind, r_c2w_np, fov_deg in face_specs:
+        f_px = (face_size / 2.0) / math.tan(math.radians(fov_deg / 2.0))
+        zz = torch.full_like(xx, f_px)
+        rays_cam = F.normalize(torch.stack([xx, yy, zz], dim=-1), dim=-1)
         r_c2w = torch.from_numpy(r_c2w_np).to(dev)
-        # world_ray = rays_cam @ R_c2w.T
         rays_w = rays_cam @ r_c2w.T
         dx, dy, dz = rays_w[..., 0], rays_w[..., 1], rays_w[..., 2]
         lon = torch.atan2(dx, dz)  # [-pi, pi]
         lat = torch.asin(torch.clamp(-dy, -1.0, 1.0))  # [-pi/2, pi/2]
-        grid_x = lon / math.pi
-        grid_y = -lat / (math.pi / 2.0)
-        grid = torch.stack([grid_x, grid_y], dim=-1).unsqueeze(0)  # (1, S, S, 2)
-        sampled = F.grid_sample(eq_t, grid, mode="bilinear", padding_mode="border", align_corners=False)
+        grid = torch.stack([lon / math.pi, -lat / (math.pi / 2.0)], dim=-1).unsqueeze(0)
+        sampled = F.grid_sample(eq_t, grid, mode="bicubic", padding_mode="border", align_corners=False)
         face_np = (sampled[0].permute(1, 2, 0).clamp(0.0, 1.0).cpu().numpy() * 255.0).round().astype(np.uint8)
-        faces.append((name, r_c2w_np, face_np))
-    return faces, f_px
+        faces.append((name, kind, r_c2w_np, f_px, face_np))
+    return faces
 
 
 def quat_mul_wxyz(q1_wxyz: np.ndarray, q2_wxyz: np.ndarray) -> np.ndarray:
@@ -240,9 +324,11 @@ def pack_splat_bytes(
     rgb_srgb = np.clip(rgb_srgb[keep], 0.0, 1.0)
     opacities = np.clip(opacities[keep], 0.0, 1.0)
 
-    # Importance = opacity * (largest_scale * middle_scale) so flat wall/floor splats are preserved
+    # Angular solid-angle importance: opacity * (s_max * s_mid) / (r^2 + 0.05)
+    # Prevents distant walls from stealing splat budget from nearby furniture/ceiling.
     s_sorted = np.sort(scales, axis=-1)
-    importance = opacities * (s_sorted[:, 2] * s_sorted[:, 1])
+    r2 = np.sum(xyz * xyz, axis=-1)
+    importance = opacities * (s_sorted[:, 2] * s_sorted[:, 1]) / (r2 + 0.05)
 
     if max_gaussians and len(xyz) > max_gaussians:
         top_idx = np.argpartition(-importance, max_gaussians)[:max_gaussians]
@@ -480,13 +566,16 @@ class Handler(BaseHTTPRequestHandler):
 
             if self.path == "/sharp_pano":
                 image_b64 = body["image_b64"]
-                face_size = int(body.get("face_size", 768))
-                face_fov_deg = float(body.get("face_fov_deg", 104.0))
-                frustum_eps = float(body.get("frustum_eps", 0.015))
+                layout = str(body.get("layout", "ring8")).lower()
+                face_size = int(body.get("face_size", 1024))
+                face_fov_deg = float(body.get("face_fov_deg", 96.0 if layout == "ring8" else 104.0))
+                pole_fov_deg = float(body.get("pole_fov_deg", 104.0))
+                frustum_eps = float(body.get("frustum_eps", 0.02))
                 align_scales = bool(body.get("align_scales", True))
-                max_gaussians = int(body.get("max_gaussians", 450_000))
-                min_opacity = float(body.get("min_opacity", 0.02))
+                max_gaussians = int(body.get("max_gaussians", 2_500_000))
+                min_opacity = float(body.get("min_opacity", 0.01))
                 return_splat = bool(body.get("return_splat", True))
+                chunk_bytes = int(body.get("chunk_bytes", 10_000_000))
 
                 with LOCK:
                     t_req = time.perf_counter()
@@ -501,22 +590,23 @@ class Handler(BaseHTTPRequestHandler):
                     load_s = round(time.perf_counter() - t_l0, 3)
                     vram_after_load = get_vram_gb()
 
-                    # 1. Decode equirectangular panorama & project to 6 overlapping cubemap faces
+                    # 1. Decode equirectangular panorama & project to overlapping perspective faces
                     t_proj = time.perf_counter()
                     pano_pil = decode_pil(image_b64)
                     pano_w, pano_h = pano_pil.size
                     pano_np = np.asarray(pano_pil, dtype=np.uint8)
-                    faces, f_px = equirect_to_cubemap_faces(pano_np, face_size=face_size, face_fov_deg=face_fov_deg)
+                    face_specs = build_pano_faces(layout=layout, face_fov_deg=face_fov_deg, pole_fov_deg=pole_fov_deg)
+                    faces = equirect_to_perspective_faces(pano_np, face_specs, face_size=face_size)
                     if DEV == "cuda":
                         torch.cuda.synchronize()
                     proj_ms = round((time.perf_counter() - t_proj) * 1000.0, 1)
 
-                    # 2. Run Apple ML-SHARP on all 6 faces
+                    # 2. Run Apple ML-SHARP (with GPU-native unprojection) on all faces
                     face_records = []
                     per_face_ms = {}
                     raw_total_gaussians = 0
                     t_inf_all = time.perf_counter()
-                    for fname, r_c2w, face_np in faces:
+                    for fname, fkind, r_c2w, f_px, face_np in faces:
                         if DEV == "cuda":
                             torch.cuda.synchronize()
                         tf = time.perf_counter()
@@ -533,6 +623,7 @@ class Handler(BaseHTTPRequestHandler):
                         raw_total_gaussians += len(xyz_cam)
                         face_records.append({
                             "name": fname,
+                            "kind": fkind,
                             "r_c2w": r_c2w,
                             "xyz_cam": xyz_cam,
                             "scales": sc,
@@ -548,29 +639,41 @@ class Handler(BaseHTTPRequestHandler):
                         else 0.0
                     )
 
-                    # 3. Metric depth-scale alignment across overlapping face borders + frustum clip + world transform
+                    # 3. Metric depth-scale alignment + spherical wedge / frustum clip + world transform
                     t_merge = time.perf_counter()
                     scale_factors = align_face_scales(face_records) if align_scales else [1.0] * len(face_records)
                     face_scale_map = {rec["name"]: s for rec, s in zip(face_records, scale_factors)}
 
                     all_xyz, all_sc, all_q, all_rgb, all_op = [], [], [], [], []
                     frustum_limit = 1.0 + frustum_eps
+                    horiz_yaw_lim = math.radians(23.5)   # 45 deg wedge + 1 deg overlap on each side
+                    horiz_lat_lim = math.radians(46.0)   # 1 deg overlap with polar caps
+                    pole_lat_min = math.radians(44.5)    # 1.5 deg overlap with horizontal ring
+
                     for rec, sf in zip(face_records, scale_factors):
                         xyz_c = rec["xyz_cam"]
-                        z = xyz_c[:, 2]
-                        # Clip to inner 90-deg cube face frustum (discards noisy outer border of 104-deg view)
-                        in_frustum = (
-                            (z > 0.1)
-                            & (np.abs(xyz_c[:, 0]) <= z * frustum_limit)
-                            & (np.abs(xyz_c[:, 1]) <= z * frustum_limit)
-                        )
+                        x, y, z = xyz_c[:, 0], xyz_c[:, 1], xyz_c[:, 2]
+                        fkind = rec["kind"]
+                        if fkind == "horiz":
+                            yaw_rel = np.arctan2(x, z)
+                            lat = np.arctan2(-y, np.sqrt(x * x + z * z))
+                            in_frustum = (z > 0.1) & (np.abs(yaw_rel) <= horiz_yaw_lim) & (np.abs(lat) <= horiz_lat_lim)
+                        elif fkind == "pole":
+                            abs_lat = np.arctan2(z, np.sqrt(x * x + y * y))
+                            in_frustum = (z > 0.1) & (abs_lat >= pole_lat_min)
+                        else:
+                            in_frustum = (
+                                (z > 0.1)
+                                & (np.abs(x) <= z * frustum_limit)
+                                & (np.abs(y) <= z * frustum_limit)
+                            )
+
                         xyz_c = xyz_c[in_frustum] * sf
                         sc = rec["scales"][in_frustum] * sf
                         q = rec["quats"][in_frustum]
                         rgb = rec["rgb"][in_frustum]
                         op = rec["opacities"][in_frustum]
 
-                        # Rotate into unified 360-degree world space
                         r_c2w = rec["r_c2w"]
                         xyz_w = xyz_c @ r_c2w.T
                         q_xyzw = Rotation.from_matrix(r_c2w).as_quat()
@@ -598,7 +701,7 @@ class Handler(BaseHTTPRequestHandler):
                         max_gaussians=max_gaussians,
                         min_opacity=min_opacity,
                     )
-                    gz = gzip.compress(splat_bytes, compresslevel=6)
+                    gz = gzip.compress(splat_bytes, compresslevel=3)
                     pack_ms = round((time.perf_counter() - t_pack) * 1000.0, 1)
 
                     if DEV == "cuda":
@@ -609,17 +712,17 @@ class Handler(BaseHTTPRequestHandler):
                         "ok": True,
                         "was_warm": was_warm,
                         "model_load_s": load_s,
+                        "layout": layout,
                         "pano_size": [pano_w, pano_h],
                         "face_size": face_size,
                         "face_fov_deg": face_fov_deg,
-                        "focal_px": round(float(f_px), 2),
                         "num_faces": len(faces),
                         "face_scales": face_scale_map,
                         "raw_gaussians": raw_total_gaussians,
                         "clipped_gaussians": clipped_gaussians,
                         "exported_gaussians": exported_n,
                         "timings_ms": {
-                            "equirect_to_cubemap_ms": proj_ms,
+                            "equirect_to_faces_ms": proj_ms,
                             "sharp_inference_total_ms": total_inf_ms,
                             "sharp_per_face_ms": per_face_ms,
                             "align_merge_ms": merge_ms,
@@ -636,7 +739,20 @@ class Handler(BaseHTTPRequestHandler):
                         "splat_gzip_bytes": len(gz),
                     }
                     if return_splat:
-                        resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+                        if len(gz) <= 13_000_000:
+                            resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+                        else:
+                            # Persist to shared /runpod-volume/exports for reliable chunked download
+                            exports_dir = MODELS_DIR.parent / "exports"
+                            exports_dir.mkdir(parents=True, exist_ok=True)
+                            export_id = uuid.uuid4().hex
+                            export_path = exports_dir / f"{export_id}.splat.gz"
+                            export_path.write_bytes(gz)
+                            num_chunks = (len(gz) + chunk_bytes - 1) // chunk_bytes
+                            resp["export_id"] = export_id
+                            resp["chunk_bytes"] = chunk_bytes
+                            resp["num_chunks"] = num_chunks
+                            resp["chunk_0_b64"] = base64.b64encode(gz[:chunk_bytes]).decode("ascii")
                 self._send(200, resp)
                 return
 

@@ -11,6 +11,7 @@ Actions supported in job["input"]["action"]:
   - "sharp"    : Run Apple ML-SHARP (photo -> 3DGS .ply)
   - "difix"    : Run NVIDIA Difix3D+ (single or batch novel-view cleanup)
 """
+import base64
 import os
 import subprocess
 import sys
@@ -176,6 +177,36 @@ def handler(job):
         res["action"] = "sharp_pano"
         res["gpu"] = gpu_info()
         return res
+
+    if action == "fetch_chunk":
+        export_id = str(inp.get("export_id", ""))
+        if not export_id or not export_id.isalnum():
+            return {"ok": False, "error": "Invalid export_id"}
+        idx = int(inp.get("chunk_index", 0))
+        chunk_bytes = int(inp.get("chunk_bytes", 10_000_000))
+        cleanup = bool(inp.get("cleanup", False))
+        p = VOLUME_ROOT / "exports" / f"{export_id}.splat.gz"
+        if not p.exists():
+            return {"ok": False, "error": f"Export {export_id} not found"}
+        total_bytes = p.stat().st_size
+        offset = idx * chunk_bytes
+        with p.open("rb") as f:
+            f.seek(offset)
+            data = f.read(chunk_bytes)
+        if cleanup:
+            try:
+                p.unlink()
+            except Exception:
+                pass
+        return {
+            "ok": True,
+            "action": "fetch_chunk",
+            "export_id": export_id,
+            "chunk_index": idx,
+            "bytes": len(data),
+            "total_bytes": total_bytes,
+            "chunk_b64": base64.b64encode(data).decode("ascii"),
+        }
 
     if action == "difix":
         res = forward_json(SHARP_URL, "/difix", inp)
