@@ -1,0 +1,759 @@
+"""End-to-end Video / Multi-View -> Crisp 1080p 3D Gaussian Splatting (.ply) pipeline.
+
+Stage 1: Extract sharp keyframes from video (Laplacian sharpness selection per bin).
+Stage 2: Depth-Anything-3 (DA3-LARGE-1.1 or Apache-2.0 DA3-BASE) recovers camera poses
+         (extrinsics + intrinsics) and a dense, confidence-filtered 3D point cloud.
+Stage 3: Official gsplat CUDA rasterizer optimizes 3D Gaussians against full-res
+         frames (1280px / 1920px) with L1 + SSIM loss, AbsGS DefaultStrategy densification,
+         and optional 6-DoF camera pose refinement (fixes subtle AI-video camera jitter).
+Stage 4: Export standard 3DGS .ply + SparkJS-compatible cameras.json.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import sys
+import time
+import types
+from pathlib import Path
+from typing import Any
+
+import imageio.v3 as iio
+import numpy as np
+import torch
+import torch.nn.functional as F
+from PIL import Image
+from plyfile import PlyData, PlyElement
+
+# Stub unused optional DA3 exporters (colmap/moviepy/trimesh/evo) so we keep container lean
+for _mod_name in ("depth_anything_3.utils.export", "depth_anything_3.utils.pose_align"):
+    if _mod_name not in sys.modules:
+        _m = types.ModuleType(_mod_name)
+        _m.export = None
+        _m.align_poses_umeyama = None
+        _m.batch_align_poses_umeyama = None
+        sys.modules[_mod_name] = _m
+
+
+_DA3_CACHE: dict[str, Any] = {}
+
+
+def _ensure_da3_plain_cache(model_id: str) -> str:
+    """Download DA3 repo files as plain files into MODELS_DIR (avoids symlinks on RunPod Global Volume)."""
+    models_root = Path(os.environ.get("MODELS_DIR", "/tmp/model_cache/models"))
+    slug = model_id.replace("/", "__").replace(".", "_")
+    local_dir = models_root / slug
+    cfg_file = local_dir / "config.json"
+    weights_file = local_dir / "model.safetensors"
+    if cfg_file.exists() and weights_file.exists() and weights_file.stat().st_size > 1_000_000:
+        return str(local_dir)
+    import shutil
+    from huggingface_hub import hf_hub_download
+    local_dir.mkdir(parents=True, exist_ok=True)
+    for fname in ("config.json", "model.safetensors"):
+        dst = local_dir / fname
+        if not dst.exists() or dst.stat().st_size < 100:
+            src = hf_hub_download(repo_id=model_id, filename=fname)
+            tmp = dst.with_suffix(dst.suffix + ".part")
+            shutil.copyfile(src, tmp)
+            tmp.replace(dst)
+    return str(local_dir)
+
+
+def get_da3_model(model_id: str = "depth-anything/DA3-LARGE-1.1", device: str = "cuda"):
+    """Load and cache Depth-Anything-3 model on GPU."""
+    if model_id in _DA3_CACHE:
+        return _DA3_CACHE[model_id]
+    da3_src = "/app/vendor/Depth-Anything-3/src"
+    if Path(da3_src).exists() and da3_src not in sys.path:
+        sys.path.insert(0, da3_src)
+    from depth_anything_3.api import DepthAnything3
+
+    t0 = time.perf_counter()
+    local_dir = _ensure_da3_plain_cache(model_id)
+    model = DepthAnything3.from_pretrained(local_dir).to(device).eval()
+    print(f"[DA3] Loaded {model_id} from {local_dir} in {time.perf_counter() - t0:.2f}s", flush=True)
+    _DA3_CACHE[model_id] = model
+    return model
+
+
+def _laplacian_sharpness(rgb: np.ndarray) -> float:
+    """Fast grayscale Laplacian variance for frame sharpness scoring."""
+    gray = (0.299 * rgb[..., 0] + 0.587 * rgb[..., 1] + 0.114 * rgb[..., 2]).astype(np.float32)
+    # Downsample 2x for speed
+    g = gray[::2, ::2]
+    lap = (
+        g[:-2, 1:-1] + g[2:, 1:-1] + g[1:-1, :-2] + g[1:-1, 2:] - 4.0 * g[1:-1, 1:-1]
+    )
+    return float(lap.var())
+
+
+def extract_keyframes(
+    video_path: Path,
+    out_dir: Path,
+    num_frames: int = 24,
+    max_width: int = 1280,
+) -> list[Path]:
+    """Extract N evenly distributed, locally sharpest frames from MP4 video."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    all_frames = list(iio.imiter(str(video_path)))
+    total = len(all_frames)
+    if total == 0:
+        raise ValueError(f"Video {video_path} contains 0 frames")
+
+    n = min(num_frames, total)
+    edges = np.linspace(0, total, n + 1, dtype=int)
+    chosen_paths: list[Path] = []
+
+    for i in range(n):
+        lo, hi = int(edges[i]), max(int(edges[i + 1]), int(edges[i]) + 1)
+        # Always pin first and last frame for exact start/end coverage
+        if i == 0:
+            best_idx = 0
+        elif i == n - 1:
+            best_idx = total - 1
+        else:
+            best_idx = lo
+            best_score = -1.0
+            for idx in range(lo, min(hi, total)):
+                sc = _laplacian_sharpness(all_frames[idx])
+                if sc > best_score:
+                    best_score = sc
+                    best_idx = idx
+
+        img = Image.fromarray(all_frames[best_idx])
+        if max_width > 0 and img.width > max_width:
+            new_h = int(round(img.height * (max_width / img.width)))
+            # Make even dimensions
+            new_h = max(2, new_h - (new_h % 2))
+            img = img.resize((max_width, new_h), Image.Resampling.LANCZOS)
+
+        p = out_dir / f"frame_{i:03d}.png"
+        img.save(p)
+        chosen_paths.append(p)
+
+    print(
+        f"[Extract] {total} video frames -> {len(chosen_paths)} keyframes "
+        f"({img.width}x{img.height})",
+        flush=True,
+    )
+    return chosen_paths
+
+
+def _gaussian_window(window_size: int, sigma: float, channels: int, device: torch.device) -> torch.Tensor:
+    coords = torch.arange(window_size, dtype=torch.float32, device=device) - window_size // 2
+    g = torch.exp(-(coords ** 2) / (2.0 * sigma ** 2))
+    g = g / g.sum()
+    win2d = g[:, None] @ g[None, :]
+    return win2d.expand(channels, 1, window_size, window_size).contiguous()
+
+
+def ssim_loss(pred: torch.Tensor, target: torch.Tensor, window: torch.Tensor) -> torch.Tensor:
+    """Differentiable 1 - SSIM loss for [1, 3, H, W] tensors in [0, 1]."""
+    pad = window.shape[-1] // 2
+    mu1 = F.conv2d(pred, window, padding=pad, groups=3)
+    mu2 = F.conv2d(target, window, padding=pad, groups=3)
+    mu1_sq, mu2_sq, mu1_mu2 = mu1 * mu1, mu2 * mu2, mu1 * mu2
+
+    sigma1_sq = F.conv2d(pred * pred, window, padding=pad, groups=3) - mu1_sq
+    sigma2_sq = F.conv2d(target * target, window, padding=pad, groups=3) - mu2_sq
+    sigma12 = F.conv2d(pred * target, window, padding=pad, groups=3) - mu1_mu2
+
+    c1, c2 = 0.01 ** 2, 0.03 ** 2
+    ssim_map = ((2.0 * mu1_mu2 + c1) * (2.0 * sigma12 + c2)) / (
+        (mu1_sq + mu2_sq + c1) * (sigma1_sq + sigma2_sq + c2) + 1e-8
+    )
+    return 1.0 - ssim_map.mean()
+
+
+def _so3_exp(w: torch.Tensor) -> torch.Tensor:
+    """Rodrigues exponential map: [..., 3] axis-angle -> [..., 3, 3] rotation matrix."""
+    theta = torch.linalg.norm(w, dim=-1, keepdim=True).clamp(min=1e-8)
+    axis = w / theta
+    x, y, z = axis[..., 0], axis[..., 1], axis[..., 2]
+    zero = torch.zeros_like(x)
+    K = torch.stack(
+        [
+            torch.stack([zero, -z, y], dim=-1),
+            torch.stack([z, zero, -x], dim=-1),
+            torch.stack([-y, x, zero], dim=-1),
+        ],
+        dim=-2,
+    )
+    eye = torch.eye(3, device=w.device, dtype=w.dtype).expand_as(K)
+    sin_t = torch.sin(theta)[..., None]
+    cos_t = torch.cos(theta)[..., None]
+    return eye + sin_t * K + (1.0 - cos_t) * (K @ K)
+
+
+def _rgb_to_sh0(rgb: torch.Tensor) -> torch.Tensor:
+    c0 = 0.28209479177387814  # sqrt(1 / (4 * pi))
+    return (rgb - 0.5) / c0
+
+
+def build_initial_point_cloud(
+    depth: np.ndarray,
+    conf: np.ndarray,
+    extrinsics: np.ndarray,
+    intrinsics: np.ndarray,
+    images_rgb: np.ndarray,
+    max_points: int = 250_000,
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Unproject high-confidence DA3 multi-view depth pixels into a clean 3D point cloud."""
+    n_views, h, w = depth.shape
+    yy, xx = np.meshgrid(np.arange(h, dtype=np.float32), np.arange(w, dtype=np.float32), indexing="ij")
+    ones = np.ones_like(xx)
+    pix = np.stack([xx, yy, ones], axis=-1).reshape(-1, 3)  # [H*W, 3]
+
+    pts_list = []
+    rgb_list = []
+    scale_list = []
+
+    conf_thresh = float(np.percentile(conf, 25))
+    pts_per_view = max(2000, max_points // max(1, n_views))
+
+    for i in range(n_views):
+        d = depth[i].reshape(-1)
+        c = conf[i].reshape(-1)
+        rgb = images_rgb[i].reshape(-1, 3).astype(np.float32) / 255.0
+
+        d_hi = float(np.percentile(d[d > 0], 98)) if np.any(d > 0) else 10.0
+        valid = (d > 1e-3) & (d <= d_hi) & (c >= conf_thresh)
+        valid_idx = np.where(valid)[0]
+        if len(valid_idx) == 0:
+            continue
+
+        if len(valid_idx) > pts_per_view:
+            rng = np.random.default_rng(42 + i)
+            valid_idx = rng.choice(valid_idx, size=pts_per_view, replace=False)
+
+        K_inv = np.linalg.inv(intrinsics[i].astype(np.float64))
+        rays = (pix[valid_idx] @ K_inv.T).astype(np.float64)
+        p_cam = rays * d[valid_idx, None]
+
+        E = np.eye(4, dtype=np.float64)
+        E[: extrinsics.shape[1], : extrinsics.shape[2]] = extrinsics[i]
+        C2W = np.linalg.inv(E)
+        p_world = (p_cam @ C2W[:3, :3].T) + C2W[:3, 3][None, :]
+
+        # Initial isotropic splat radius proportional to pixel footprint at depth d
+        fx = float(intrinsics[i, 0, 0])
+        px_radius = np.clip((d[valid_idx] / max(fx, 1.0)) * 1.15, 1e-4, 0.5)
+
+        pts_list.append(p_world.astype(np.float32))
+        rgb_list.append(rgb[valid_idx].astype(np.float32))
+        scale_list.append(px_radius.astype(np.float32))
+
+    pts = np.concatenate(pts_list, axis=0)
+    cols = np.concatenate(rgb_list, axis=0)
+    radii = np.concatenate(scale_list, axis=0)
+    print(f"[Init] Built dense point cloud: {len(pts):,} points from {n_views} views", flush=True)
+    return pts, cols, radii
+
+
+def save_standard_3dgs_ply(
+    means: torch.Tensor,
+    scales_log: torch.Tensor,
+    quats: torch.Tensor,
+    opacities_logit: torch.Tensor,
+    sh0: torch.Tensor,
+    shN: torch.Tensor | None,
+    out_path: Path,
+) -> int:
+    """Export standard 3DGS .ply compatible with SparkJS, SuperSplat, and gsplat."""
+    xyz = means.detach().cpu().numpy().astype(np.float32)
+    normals = np.zeros_like(xyz)
+    f_dc = sh0.detach().cpu().numpy().reshape(-1, 3).astype(np.float32)
+    op = opacities_logit.detach().cpu().numpy().reshape(-1, 1).astype(np.float32)
+    sc = scales_log.detach().cpu().numpy().astype(np.float32)
+    q = F.normalize(quats.detach(), dim=-1).cpu().numpy().astype(np.float32)
+
+    cols_list = [xyz, normals, f_dc]
+    names = ["x", "y", "z", "nx", "ny", "nz", "f_dc_0", "f_dc_1", "f_dc_2"]
+
+    if shN is not None and shN.numel() > 0:
+        # Standard 3DGS PLY stores f_rest transposed: [N, 3, K] -> flattened
+        f_rest = shN.detach().transpose(1, 2).contiguous().cpu().numpy().reshape(len(xyz), -1).astype(np.float32)
+        cols_list.append(f_rest)
+        names.extend([f"f_rest_{i}" for i in range(f_rest.shape[1])])
+
+    cols_list.extend([op, sc, q])
+    names.extend(["opacity", "scale_0", "scale_1", "scale_2", "rot_0", "rot_1", "rot_2", "rot_3"])
+
+    data = np.concatenate(cols_list, axis=1)
+    dtype = [(n, "f4") for n in names]
+    el = np.empty(len(xyz), dtype=dtype)
+    for idx, n in enumerate(names):
+        el[n] = data[:, idx]
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    PlyData([PlyElement.describe(el, "vertex")]).write(str(out_path))
+    return len(xyz)
+
+
+def save_standard_3dgs_splat(
+    means: torch.Tensor,
+    scales_log: torch.Tensor,
+    quats: torch.Tensor,
+    opacities_logit: torch.Tensor,
+    sh0: torch.Tensor,
+    out_path: Path,
+) -> int:
+    """Export compact Antimatter15/SparkJS 32-byte-per-Gaussian .splat binary file."""
+    C0 = 0.28209479177387814
+    xyz = means.detach().cpu().numpy().astype(np.float32)
+    sc = np.exp(scales_log.detach().clamp(max=2.0).cpu().numpy()).astype(np.float32)
+    q = F.normalize(quats.detach(), dim=-1).cpu().numpy().astype(np.float32)  # (w, x, y, z)
+    op = torch.sigmoid(opacities_logit.detach()).cpu().numpy().reshape(-1)
+    rgb = np.clip(0.5 + C0 * sh0.detach().cpu().numpy().reshape(-1, 3), 0.0, 1.0)
+
+    # Sort descending by visual importance (volume * opacity)
+    order = np.argsort(-(sc[:, 0] * sc[:, 1] * sc[:, 2] * op))
+    xyz, sc, q, op, rgb = xyz[order], sc[order], q[order], op[order], rgb[order]
+
+    rgba = np.empty((len(xyz), 4), dtype=np.uint8)
+    rgba[:, :3] = np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    rgba[:, 3] = np.clip(op * 255.0, 0, 255).astype(np.uint8)
+    rot_u8 = np.clip(q * 128.0 + 128.0, 0, 255).astype(np.uint8)
+
+    dtype = np.dtype([
+        ("pos", "<f4", 3),
+        ("scale", "<f4", 3),
+        ("rgba", "u1", 4),
+        ("rot", "u1", 4),
+    ])
+    buf = np.empty(len(xyz), dtype=dtype)
+    buf["pos"] = xyz
+    buf["scale"] = sc
+    buf["rgba"] = rgba
+    buf["rot"] = rot_u8
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    out_path.write_bytes(buf.tobytes())
+    return len(xyz)
+
+
+def train_gsplat_3dgs(
+    frame_paths: list[Path],
+    extrinsics_w2c: np.ndarray,
+    intrinsics_da3: np.ndarray,
+    da3_hw: tuple[int, int],
+    init_pts: np.ndarray,
+    init_rgb: np.ndarray,
+    init_radii: np.ndarray,
+    out_ply: Path,
+    train_steps: int = 2500,
+    sh_degree: int = 2,
+    pose_opt: bool = True,
+    max_gaussians: int = 1_200_000,
+    out_splat: Path | None = None,
+) -> dict[str, Any]:
+    """Optimize high-res 3DGS using official gsplat CUDA rasterizer + DefaultStrategy."""
+    from gsplat import DefaultStrategy, rasterization
+
+    device = torch.device("cuda")
+    n_views = len(frame_paths)
+
+    # Load full-resolution training frames to GPU once (~150MB for 24x 1280x720)
+    gt_imgs = []
+    for p in frame_paths:
+        arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255.0
+        gt_imgs.append(torch.from_numpy(arr))
+    gt_stack = torch.stack(gt_imgs, dim=0).to(device)  # [N, H, W, 3]
+    H, W = int(gt_stack.shape[1]), int(gt_stack.shape[2])
+
+    # Rescale DA3 intrinsics from (da3_h, da3_w) -> (H, W)
+    da3_h, da3_w = da3_hw
+    sx, sy = W / float(da3_w), H / float(da3_h)
+    Ks_np = intrinsics_da3.astype(np.float32).copy()
+    Ks_np[:, 0, 0] *= sx
+    Ks_np[:, 0, 2] *= sx
+    Ks_np[:, 1, 1] *= sy
+    Ks_np[:, 1, 2] *= sy
+    Ks = torch.from_numpy(Ks_np).to(device)  # [N, 3, 3]
+
+    # Build [N, 4, 4] w2c viewmats
+    viewmats_np = np.repeat(np.eye(4, dtype=np.float32)[None], n_views, axis=0)
+    viewmats_np[:, : extrinsics_w2c.shape[1], : extrinsics_w2c.shape[2]] = extrinsics_w2c.astype(np.float32)
+    viewmats = torch.from_numpy(viewmats_np).to(device)
+
+    # Compute scene scale from camera centers
+    c2ws = torch.linalg.inv(viewmats)
+    cam_centers = c2ws[:, :3, 3]
+    cam_extent = float(torch.linalg.norm(cam_centers - cam_centers.mean(dim=0, keepdim=True), dim=-1).max().item())
+    pts_extent = float(np.percentile(np.linalg.norm(init_pts - init_pts.mean(0), axis=1), 75))
+    scene_scale = max(cam_extent * 1.1, pts_extent * 0.5, 0.5)
+
+    # Initialize Gaussian parameters
+    n_pts = len(init_pts)
+    means = torch.from_numpy(init_pts).to(device)
+    log_scales = torch.log(torch.from_numpy(init_radii)[:, None].repeat(1, 3).clamp(min=1e-5)).to(device)
+    quats = torch.zeros((n_pts, 4), device=device, dtype=torch.float32)
+    quats[:, 0] = 1.0
+    # Initial opacity ~0.25 (logit = -1.1)
+    opacities = torch.full((n_pts,), -1.1, device=device, dtype=torch.float32)
+    sh0 = _rgb_to_sh0(torch.from_numpy(init_rgb).to(device))[:, None, :]  # [N, 1, 3]
+    n_sh_rest = (sh_degree + 1) ** 2 - 1
+
+    param_dict = {
+        "means": torch.nn.Parameter(means),
+        "scales": torch.nn.Parameter(log_scales),
+        "quats": torch.nn.Parameter(quats),
+        "opacities": torch.nn.Parameter(opacities),
+        "sh0": torch.nn.Parameter(sh0),
+    }
+    if n_sh_rest > 0:
+        param_dict["shN"] = torch.nn.Parameter(torch.zeros((n_pts, n_sh_rest, 3), device=device, dtype=torch.float32))
+    params = torch.nn.ParameterDict(param_dict)
+
+    lr_means_init = 1.6e-4 * scene_scale
+    lr_means_final = 1.6e-6 * scene_scale
+    optimizers = {
+        "means": torch.optim.Adam([params["means"]], lr=lr_means_init, eps=1e-15),
+        "scales": torch.optim.Adam([params["scales"]], lr=5e-3, eps=1e-15),
+        "quats": torch.optim.Adam([params["quats"]], lr=1e-3, eps=1e-15),
+        "opacities": torch.optim.Adam([params["opacities"]], lr=5e-2, eps=1e-15),
+        "sh0": torch.optim.Adam([params["sh0"]], lr=2.5e-3, eps=1e-15),
+    }
+    if n_sh_rest > 0:
+        optimizers["shN"] = torch.optim.Adam([params["shN"]], lr=2.5e-3 / 20.0, eps=1e-15)
+
+    # Optional 6-DoF per-camera pose refinement (keeps frame 0 anchored)
+    pose_rot = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
+    pose_trans = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
+    pose_optimizer = torch.optim.Adam([pose_rot, pose_trans], lr=2e-4) if pose_opt else None
+
+    refine_stop = int(train_steps * 0.72)
+    strategy = DefaultStrategy(
+        prune_opa=0.008,
+        grow_grad2d=0.0006,  # AbsGS threshold
+        grow_scale3d=0.01,
+        prune_scale3d=0.12,
+        refine_start_iter=250,
+        refine_stop_iter=refine_stop,
+        refine_every=120,
+        reset_every=1200,
+        pause_refine_after_reset=n_views * 2,
+        absgrad=True,
+        verbose=False,
+    )
+    strategy.check_sanity(params, optimizers)
+    strategy_state = strategy.initialize_state(scene_scale=scene_scale)
+
+    ssim_win = _gaussian_window(11, 1.5, 3, device)
+    rng = np.random.default_rng(1234)
+    order = rng.permutation(n_views)
+    cursor = 0
+
+    t_start = time.perf_counter()
+    last_psnr = 0.0
+
+    for step in range(train_steps):
+        if cursor >= n_views:
+            order = rng.permutation(n_views)
+            cursor = 0
+        cam_idx = int(order[cursor])
+        cursor += 1
+
+        # Exponential LR decay on means
+        frac = step / max(1, train_steps - 1)
+        lr_m = lr_means_init * ((lr_means_final / lr_means_init) ** frac)
+        optimizers["means"].param_groups[0]["lr"] = lr_m
+
+        # Ramp SH degree gradually
+        active_sh = min(sh_degree, step // 600)
+
+        for opt in optimizers.values():
+            opt.zero_grad(set_to_none=True)
+        if pose_optimizer is not None:
+            pose_optimizer.zero_grad(set_to_none=True)
+
+        vm = viewmats[cam_idx : cam_idx + 1]
+        if pose_opt and step >= 150 and cam_idx > 0:
+            dR = _so3_exp(pose_rot[cam_idx : cam_idx + 1])  # [1, 3, 3]
+            dt = pose_trans[cam_idx : cam_idx + 1] * scene_scale  # [1, 3]
+            delta = torch.eye(4, device=device).unsqueeze(0).clone()
+            delta[:, :3, :3] = dR
+            delta[:, :3, 3] = dt
+            vm = delta @ vm
+
+        colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
+        renders, alphas, info = rasterization(
+            means=params["means"],
+            quats=F.normalize(params["quats"], dim=-1),
+            scales=torch.exp(params["scales"].clamp(max=2.0)),
+            opacities=torch.sigmoid(params["opacities"]),
+            colors=colors,
+            viewmats=vm,
+            Ks=Ks[cam_idx : cam_idx + 1],
+            width=W,
+            height=H,
+            sh_degree=active_sh,
+            absgrad=True,
+            packed=False,
+            render_mode="RGB",
+        )
+
+        # Keep Gaussian count bounded
+        allow_densify = len(params["means"]) < max_gaussians
+        if allow_densify:
+            strategy.step_pre_backward(params, optimizers, strategy_state, step, info)
+
+        pred_rgb = renders[0].clamp(0.0, 1.0)  # [H, W, 3]
+        gt_rgb = gt_stack[cam_idx]  # [H, W, 3]
+
+        l1 = F.l1_loss(pred_rgb, gt_rgb)
+        l_ssim = ssim_loss(
+            pred_rgb.permute(2, 0, 1).unsqueeze(0),
+            gt_rgb.permute(2, 0, 1).unsqueeze(0),
+            ssim_win,
+        )
+        # Mild scale regularization prevents giant spiky floater splats
+        scale_reg = 0.002 * torch.exp(params["scales"]).mean()
+        loss = 0.8 * l1 + 0.2 * l_ssim + scale_reg
+        loss.backward()
+
+        for opt in optimizers.values():
+            opt.step()
+        if pose_optimizer is not None and step >= 150 and cam_idx > 0:
+            pose_optimizer.step()
+
+        if allow_densify:
+            strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=False)
+
+        if step % 250 == 0 or step == train_steps - 1:
+            with torch.no_grad():
+                mse = F.mse_loss(pred_rgb, gt_rgb).item()
+                last_psnr = -10.0 * math.log10(max(mse, 1e-10))
+            print(
+                f"[gsplat] step {step:4d}/{train_steps} | loss={loss.item():.4f} | "
+                f"PSNR={last_psnr:.2f} dB | GS={len(params['means']):,}",
+                flush=True,
+            )
+
+    torch.cuda.synchronize()
+    train_sec = time.perf_counter() - t_start
+
+    # Compute mean PSNR across all training views
+    psnrs = []
+    with torch.no_grad():
+        colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
+        for i in range(n_views):
+            vm = viewmats[i : i + 1]
+            if pose_opt and i > 0:
+                dR = _so3_exp(pose_rot[i : i + 1])
+                dt = pose_trans[i : i + 1] * scene_scale
+                delta = torch.eye(4, device=device).unsqueeze(0).clone()
+                delta[:, :3, :3] = dR
+                delta[:, :3, 3] = dt
+                vm = delta @ vm
+            r, _, _ = rasterization(
+                means=params["means"],
+                quats=F.normalize(params["quats"], dim=-1),
+                scales=torch.exp(params["scales"].clamp(max=2.0)),
+                opacities=torch.sigmoid(params["opacities"]),
+                colors=colors,
+                viewmats=vm,
+                Ks=Ks[i : i + 1],
+                width=W,
+                height=H,
+                sh_degree=sh_degree,
+                packed=False,
+                render_mode="RGB",
+            )
+            mse = F.mse_loss(r[0].clamp(0.0, 1.0), gt_stack[i]).item()
+            psnrs.append(-10.0 * math.log10(max(mse, 1e-10)))
+
+    mean_psnr = float(np.mean(psnrs))
+    # Final opacity prune of invisible splats (<0.005)
+    with torch.no_grad():
+        keep = torch.sigmoid(params["opacities"]) > 0.005
+        n_saved = save_standard_3dgs_ply(
+            params["means"][keep],
+            params["scales"][keep],
+            params["quats"][keep],
+            params["opacities"][keep],
+            params["sh0"][keep],
+            params["shN"][keep] if n_sh_rest > 0 else None,
+            out_ply,
+        )
+        if out_splat is not None:
+            save_standard_3dgs_splat(
+                params["means"][keep],
+                params["scales"][keep],
+                params["quats"][keep],
+                params["opacities"][keep],
+                params["sh0"][keep],
+                out_splat,
+            )
+
+    stats = {
+        "num_gaussians": n_saved,
+        "mean_psnr_db": round(mean_psnr, 2),
+        "train_sec": round(train_sec, 2),
+        "resolution": [W, H],
+        "ply_mb": round(out_ply.stat().st_size / 1e6, 2),
+    }
+    if out_splat is not None and out_splat.exists():
+        stats["splat_mb"] = round(out_splat.stat().st_size / 1e6, 2)
+    return stats
+
+
+def export_cameras_json(
+    extrinsics_w2c: np.ndarray,
+    intrinsics_da3: np.ndarray,
+    da3_hw: tuple[int, int],
+    frame_paths: list[Path],
+    depth_median: float,
+    out_path: Path,
+) -> dict[str, Any]:
+    """Save SparkJS/Three.js OpenGL camera trajectory for video_viewer.html."""
+    cams = []
+    for i in range(len(extrinsics_w2c)):
+        E = np.eye(4)
+        E[: extrinsics_w2c.shape[1], : extrinsics_w2c.shape[2]] = extrinsics_w2c[i]
+        C2W = np.linalg.inv(E)
+        pos_cv = C2W[:3, 3]
+        fwd_cv = C2W[:3, 2]
+        cams.append(
+            {
+                "frame": frame_paths[i].name,
+                "pos_gl": [float(pos_cv[0]), float(-pos_cv[1]), float(-pos_cv[2])],
+                "fwd_gl": [float(fwd_cv[0]), float(-fwd_cv[1]), float(-fwd_cv[2])],
+            }
+        )
+    meta = {
+        "num_frames": len(frame_paths),
+        "depth_median": float(depth_median),
+        "intrinsics_0": intrinsics_da3[0].tolist(),
+        "processed_hw": [int(da3_hw[0]), int(da3_hw[1])],
+        "cameras": cams,
+    }
+    out_path.write_text(json.dumps(meta, indent=2))
+    return meta
+
+
+def reconstruct_video_to_3dgs(
+    video_path: Path | None,
+    work_dir: Path,
+    num_frames: int = 24,
+    max_width: int = 1280,
+    train_steps: int = 2500,
+    sh_degree: int = 0,
+    pose_opt: bool = True,
+    da3_model: str = "depth-anything/DA3-LARGE-1.1",
+    da3_res: int = 504,
+    max_gaussians: int = 450_000,
+    pre_extracted_frames: list[Path] | None = None,
+    export_splat: bool = True,
+) -> dict[str, Any]:
+    """Full video -> crisp multi-view 3DGS .ply/.splat + cameras.json."""
+    t_total = time.perf_counter()
+    work_dir.mkdir(parents=True, exist_ok=True)
+    frames_dir = work_dir / "frames"
+
+    if pre_extracted_frames:
+        frame_paths = list(pre_extracted_frames)
+    else:
+        assert video_path is not None, "Either video_path or pre_extracted_frames is required"
+        frame_paths = extract_keyframes(video_path, frames_dir, num_frames=num_frames, max_width=max_width)
+
+    t_da3 = time.perf_counter()
+    model = get_da3_model(da3_model, device="cuda")
+    with torch.inference_mode(), torch.amp.autocast("cuda", dtype=torch.bfloat16):
+        pred = model.inference(
+            [str(p) for p in frame_paths],
+            process_res=da3_res,
+            infer_gs=False,
+            ref_view_strategy="first",
+        )
+    torch.cuda.synchronize()
+    da3_sec = time.perf_counter() - t_da3
+    print(f"[DA3] Poses & depth ready in {da3_sec:.2f}s | depth shape={pred.depth.shape}", flush=True)
+
+    init_pts, init_rgb, init_radii = build_initial_point_cloud(
+        pred.depth,
+        pred.conf,
+        pred.extrinsics,
+        pred.intrinsics,
+        pred.processed_images,
+        max_points=260_000,
+    )
+
+    out_ply = work_dir / "scene.ply"
+    out_splat = (work_dir / "scene.splat") if export_splat else None
+    out_cams = work_dir / "cameras.json"
+
+    train_stats = train_gsplat_3dgs(
+        frame_paths=frame_paths,
+        extrinsics_w2c=pred.extrinsics,
+        intrinsics_da3=pred.intrinsics,
+        da3_hw=(int(pred.depth.shape[1]), int(pred.depth.shape[2])),
+        init_pts=init_pts,
+        init_rgb=init_rgb,
+        init_radii=init_radii,
+        out_ply=out_ply,
+        train_steps=train_steps,
+        sh_degree=sh_degree,
+        pose_opt=pose_opt,
+        max_gaussians=max_gaussians,
+        out_splat=out_splat,
+    )
+
+    cam_meta = export_cameras_json(
+        pred.extrinsics,
+        pred.intrinsics,
+        (int(pred.depth.shape[1]), int(pred.depth.shape[2])),
+        frame_paths,
+        float(np.median(pred.depth)),
+        out_cams,
+    )
+
+    total_sec = time.perf_counter() - t_total
+    gpu_name = torch.cuda.get_device_name(0) if torch.cuda.is_available() else "cpu"
+    return {
+        "ply_path": str(out_ply),
+        "splat_path": str(out_splat) if out_splat else None,
+        "cameras_path": str(out_cams),
+        "cameras": cam_meta,
+        "stats": {
+            **train_stats,
+            "da3_model": da3_model,
+            "da3_sec": round(da3_sec, 2),
+            "total_sec": round(total_sec, 2),
+            "num_frames": len(frame_paths),
+            "gpu": gpu_name,
+        },
+    }
+
+
+def main():
+    parser = argparse.ArgumentParser(description="Video -> High-Res 3DGS (DA3 + gsplat)")
+    parser.add_argument("--video", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=Path("./output"))
+    parser.add_argument("--num_frames", type=int, default=24)
+    parser.add_argument("--max_width", type=int, default=1280)
+    parser.add_argument("--train_steps", type=int, default=2500)
+    parser.add_argument("--sh_degree", type=int, default=2)
+    parser.add_argument("--no_pose_opt", action="store_true")
+    parser.add_argument("--da3_model", type=str, default=os.environ.get("DA3_MODEL", "depth-anything/DA3-LARGE-1.1"))
+    args = parser.parse_args()
+
+    res = reconstruct_video_to_3dgs(
+        video_path=args.video,
+        work_dir=args.out,
+        num_frames=args.num_frames,
+        max_width=args.max_width,
+        train_steps=args.train_steps,
+        sh_degree=args.sh_degree,
+        pose_opt=not args.no_pose_opt,
+        da3_model=args.da3_model,
+    )
+    print(json.dumps(res["stats"], indent=2))
+
+
+if __name__ == "__main__":
+    main()

@@ -2,7 +2,7 @@
 #   - v2 Scene (DA3METRIC-LARGE + GeoCalib + SAM 2.1 + KeypointRCNN) in /opt/venv-v2
 #   - ML-SHARP + Difix3D+ (nvidia/difix_ref) in /opt/venv-sharp
 # Both venvs share base PyTorch 2.6 + CUDA 12.4 via --system-site-packages (standard pip respects system torch!).
-FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-runtime
+FROM pytorch/pytorch:2.6.0-cuda12.4-cudnn9-devel
 
 LABEL org.opencontainers.image.source="https://github.com/Neonserg/igenai-l40s-worker"
 LABEL org.opencontainers.image.description="Unified RunPod Serverless L40S worker for v2 Scene, ML-SHARP, and Difix3D+"
@@ -15,6 +15,8 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         git \
         curl \
         ffmpeg \
+        ninja-build \
+        build-essential \
         libgl1 \
         libglib2.0-0 \
         libgomp1 \
@@ -48,7 +50,10 @@ RUN /opt/conda/bin/python -m venv --system-site-packages /opt/venv-v2 \
         "addict>=2.4.0" \
         "einops>=0.8.0" \
         "matplotlib>=3.8.0" \
-        "pyyaml>=6.0"
+        "pyyaml>=6.0" \
+        "plyfile>=1.0.3" \
+        "imageio[ffmpeg]>=2.34.0" \
+    && TORCH_CUDA_ARCH_LIST="8.9" MAX_JOBS=4 /opt/venv-v2/bin/pip install --no-cache-dir --no-build-isolation "gsplat==1.5.3"
 
 # 4. Venv 2 (/opt/venv-sharp): ML-SHARP + Difix3D+ (Difix3D pins diffusers==0.25.1 + transformers==4.38.2 + peft==0.9.0)
 RUN /opt/conda/bin/python -m venv --system-site-packages /opt/venv-sharp \
@@ -73,7 +78,7 @@ RUN /opt/conda/bin/python -m venv --system-site-packages /opt/venv-sharp \
     && /opt/venv-sharp/bin/pip install --no-cache-dir --no-deps /app/vendor/ml-sharp
 
 # Build-time import & metadata sanity check for BOTH venvs
-RUN /opt/venv-v2/bin/python -c "import sys, importlib.metadata; sys.path[:0]=['/app/vendor/GeoCalib','/app/vendor/Depth-Anything-3/src']; import torch, torchvision, cv2, kornia, timm, transformers; from transformers import Sam2Model, Sam2Processor; from geocalib import GeoCalib; from depth_anything_3.cfg import load_config; print('venv-v2 OK:', torch.__version__, importlib.metadata.version('torch'), transformers.__version__)" \
+RUN /opt/venv-v2/bin/python -c "import sys, importlib.metadata; sys.path[:0]=['/app/vendor/GeoCalib','/app/vendor/Depth-Anything-3/src']; import torch, torchvision, cv2, kornia, timm, transformers, gsplat, plyfile; from transformers import Sam2Model, Sam2Processor; from geocalib import GeoCalib; from depth_anything_3.cfg import load_config; print('venv-v2 OK:', torch.__version__, importlib.metadata.version('torch'), transformers.__version__, 'gsplat:', gsplat.__version__)" \
     && /opt/venv-sharp/bin/python -c "import sys, importlib.metadata; sys.path.insert(0,'/app/vendor/Difix3D/src'); import torch, diffusers, transformers, peft, sharp; from pipeline_difix import DifixPipeline; from sharp.models import PredictorParams, create_predictor; from sharp.utils import io as sharp_io; from sharp.utils.gaussians import save_ply, unproject_gaussians; print('venv-sharp OK:', torch.__version__, importlib.metadata.version('torch'), diffusers.__version__, transformers.__version__)"
 
 # 5. Copy worker code

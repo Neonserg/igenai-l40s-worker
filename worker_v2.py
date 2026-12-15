@@ -5,6 +5,7 @@ Models are lazy-loaded on first request (or /warmup) and kept resident in VRAM o
 Weights are cached on /runpod-volume/models (when mounted) so cold starts stay fast.
 """
 import base64
+import gzip
 import json
 import os
 import sys
@@ -135,6 +136,105 @@ class Handler(BaseHTTPRequestHandler):
                     }
                     if return_fit:
                         resp["fit"] = fit_data
+                self._send(200, resp)
+                return
+
+            if self.path == "/video_3dgs":
+                import video_3dgs_pipeline as v3d
+
+                num_frames = int(body.get("num_frames", 24))
+                max_width = int(body.get("max_width", 1280))
+                train_steps = int(body.get("train_steps", 2500))
+                sh_degree = int(body.get("sh_degree", 0))
+                pose_opt = bool(body.get("pose_opt", True))
+                da3_model = body.get("da3_model", "depth-anything/DA3-LARGE-1.1")
+                da3_res = int(body.get("da3_res", 504))
+                max_gaussians = int(body.get("max_gaussians", 450_000))
+                return_format = str(body.get("return_format", "splat")).lower()
+                upload_url = body.get("upload_url")
+
+                with LOCK:
+                    t_req = time.perf_counter()
+                    if DEV == "cuda":
+                        torch.cuda.reset_peak_memory_stats()
+
+                    with tempfile.TemporaryDirectory(prefix="video_3dgs_") as tmp:
+                        tmp_dir = Path(tmp)
+                        video_path = None
+                        pre_frames = None
+
+                        if body.get("frames_b64"):
+                            fdir = tmp_dir / "in_frames"
+                            fdir.mkdir(parents=True, exist_ok=True)
+                            pre_frames = []
+                            for idx, fb64 in enumerate(body["frames_b64"]):
+                                fp = fdir / f"frame_{idx:03d}.jpg"
+                                fp.write_bytes(base64.b64decode(fb64))
+                                pre_frames.append(fp)
+                        elif body.get("video_b64"):
+                            video_path = tmp_dir / "input.mp4"
+                            video_path.write_bytes(base64.b64decode(body["video_b64"]))
+                        else:
+                            self._send(400, {"ok": False, "error": "Provide video_b64 or frames_b64"})
+                            return
+
+                        res = v3d.reconstruct_video_to_3dgs(
+                            video_path=video_path,
+                            work_dir=tmp_dir / "work",
+                            num_frames=num_frames,
+                            max_width=max_width,
+                            train_steps=train_steps,
+                            sh_degree=sh_degree,
+                            pose_opt=pose_opt,
+                            da3_model=da3_model,
+                            da3_res=da3_res,
+                            max_gaussians=max_gaussians,
+                            pre_extracted_frames=pre_frames,
+                            export_splat=(return_format == "splat"),
+                        )
+
+                        peak_vram_gb = (
+                            round(torch.cuda.max_memory_allocated() / 1e9, 3)
+                            if DEV == "cuda"
+                            else 0.0
+                        )
+
+                        resp = {
+                            "ok": True,
+                            "wall_s": round(time.perf_counter() - t_req, 2),
+                            "stats": res["stats"],
+                            "cameras": res["cameras"],
+                            "peak_vram_gb": peak_vram_gb,
+                            "vram": get_vram_gb(),
+                        }
+
+                        if upload_url:
+                            import urllib.request
+                            ply_bytes = Path(res["ply_path"]).read_bytes()
+                            req = urllib.request.Request(
+                                upload_url,
+                                data=ply_bytes,
+                                method="PUT",
+                                headers={"Content-Type": "application/octet-stream"},
+                            )
+                            with urllib.request.urlopen(req, timeout=120) as uresp:
+                                resp["upload_status"] = uresp.status
+                        elif return_format == "splat" and res.get("splat_path"):
+                            raw = Path(res["splat_path"]).read_bytes()
+                            gz = gzip.compress(raw, compresslevel=6)
+                            resp["splat_bytes"] = len(raw)
+                            resp["splat_gzip_bytes"] = len(gz)
+                            resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+                        elif return_format == "ply":
+                            raw = Path(res["ply_path"]).read_bytes()
+                            gz = gzip.compress(raw, compresslevel=3)
+                            resp["ply_bytes"] = len(raw)
+                            resp["ply_gzip_bytes"] = len(gz)
+                            resp["ply_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+
+                    if DEV == "cuda":
+                        torch.cuda.empty_cache()
+
                 self._send(200, resp)
                 return
 
