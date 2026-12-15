@@ -205,6 +205,7 @@ def handler(job):
                 "image_b64": inp["image_b64"],
                 "work_dir": str(work_dir),
                 "upscale_4x": bool(inp.get("upscale_4x", True)),
+                "upscale_scale": float(inp.get("upscale_scale", 0.0)),
                 "face_size": int(inp.get("face_size", 1024)),
                 "face_fov_deg": float(inp.get("face_fov_deg", 96.0)),
                 "pole_fov_deg": float(inp.get("pole_fov_deg", 104.0)),

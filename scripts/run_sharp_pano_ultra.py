@@ -83,7 +83,11 @@ def main():
     ap.add_argument("--image", required=True)
     ap.add_argument("--out-dir", default=str(WORKSPACE / "sharp_test_output" / "pano_living_room"))
     ap.add_argument("--out-name", default="panorama_sharp_360_ultra.spz")
-    ap.add_argument("--refine-steps", type=int, default=300)
+    ap.add_argument("--report-name", default="benchmark_report_ultra.json")
+    ap.add_argument("--refine-steps", type=int, default=0)
+    ap.add_argument("--upscale-scale", type=float, default=0.0)
+    ap.add_argument("--face-size", type=int, default=1024)
+    ap.add_argument("--no-difix", action="store_true")
     ap.add_argument("--also-warm", action="store_true")
     args = ap.parse_args()
 
@@ -99,8 +103,9 @@ def main():
         "action": "sharp_pano_ultra",
         "image_b64": img_b64,
         "upscale_4x": True,
-        "face_size": 1024,
-        "use_difix": True,
+        "upscale_scale": args.upscale_scale,
+        "face_size": args.face_size,
+        "use_difix": (not args.no_difix),
         "refine_steps": args.refine_steps,
         "return_spz": True,
     }, label="sharp_pano_ultra", timeout_s=600)
@@ -163,8 +168,9 @@ def main():
             "image_b64": img_b64,
             "upscale_4x": True,
             "face_size": 1024,
-            "use_difix": True,
+            "use_difix": (not args.no_difix),
             "refine_steps": args.refine_steps,
+            "fill_holes": True,
             "return_spz": False,
         }, label="sharp_pano_ultra_warm", timeout_s=420)
         out2 = res2.get("output") or {}
@@ -183,7 +189,7 @@ def main():
     report["balance_after"] = bal_after
     report["spent_usd"] = round(bal_before["balanceAmount"] - bal_after["balanceAmount"], 6)
 
-    rep_path = out_dir / "benchmark_report_ultra.json"
+    rep_path = out_dir / args.report_name
     rep_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n=== DONE! Report saved to {rep_path} | Balance delta: ${report['spent_usd']:.6f} ===", flush=True)
     print(json.dumps(report, indent=2), flush=True)

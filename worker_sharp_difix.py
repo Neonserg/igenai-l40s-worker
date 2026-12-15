@@ -774,6 +774,7 @@ class Handler(BaseHTTPRequestHandler):
                 work_dir = Path(body["work_dir"])
                 work_dir.mkdir(parents=True, exist_ok=True)
                 do_upscale = bool(body.get("upscale_4x", True))
+                upscale_scale = float(body.get("upscale_scale", 0.0))  # 0 = auto (4x if w<=2048 else none); 2.0 = 2x via 4x+Lanczos
                 face_size = int(body.get("face_size", 1024))
                 face_fov_deg = float(body.get("face_fov_deg", 96.0))
                 pole_fov_deg = float(body.get("pole_fov_deg", 104.0))
@@ -790,10 +791,11 @@ class Handler(BaseHTTPRequestHandler):
                     orig_w, orig_h = pano_pil.size
                     pano_np = np.asarray(pano_pil, dtype=np.uint8)
 
-                    # 1a. Optional 4x RealESRGAN AI Upscale (with 360-deg wrap padding)
+                    # 1a. Optional RealESRGAN AI Upscale (with 360-deg wrap padding)
                     esrgan_load_s = 0.0
                     upscale_ms = 0.0
-                    if do_upscale and orig_w <= 2048:
+                    should_up = (upscale_scale > 1.0) or (do_upscale and upscale_scale == 0.0 and orig_w <= 2048)
+                    if should_up:
                         t_el = time.perf_counter()
                         esr = ensure_esrgan()
                         esrgan_load_s = round(time.perf_counter() - t_el, 3)
@@ -801,6 +803,13 @@ class Handler(BaseHTTPRequestHandler):
                             torch.cuda.synchronize()
                         t_up = time.perf_counter()
                         pano_np = realesrgan_minimal.upscale_panorama_4x(esr, pano_np, device=DEV, tile=512, tile_pad=32)
+                        if upscale_scale > 1.0 and abs(upscale_scale - 4.0) > 0.05:
+                            tgt_w = int(round(orig_w * upscale_scale))
+                            tgt_h = int(round(orig_h * upscale_scale))
+                            pano_np = np.asarray(
+                                Image.fromarray(pano_np).resize((tgt_w, tgt_h), Image.Resampling.LANCZOS),
+                                dtype=np.uint8,
+                            )
                         if DEV == "cuda":
                             torch.cuda.synchronize()
                         upscale_ms = round((time.perf_counter() - t_up) * 1000.0, 1)
