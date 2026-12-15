@@ -171,13 +171,19 @@ def handler(job):
         res["gpu"] = gpu_info()
         return res
 
+    if action == "sharp_pano":
+        res = forward_json(SHARP_URL, "/sharp_pano", inp, timeout=300)
+        res["action"] = "sharp_pano"
+        res["gpu"] = gpu_info()
+        return res
+
     if action == "difix":
         res = forward_json(SHARP_URL, "/difix", inp)
         res["action"] = "difix"
         res["gpu"] = gpu_info()
         return res
 
-    return {"ok": False, "error": f"Unknown action: {action}. Expected: health, warmup, v2_scene, video_3dgs, sharp, difix"}
+    return {"ok": False, "error": f"Unknown action: {action}. Expected: health, warmup, v2_scene, video_3dgs, sharp, sharp_pano, difix"}
 
 
 if __name__ == "__main__":
