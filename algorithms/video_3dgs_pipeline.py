@@ -420,6 +420,7 @@ def train_gsplat_3dgs(
     prune_floaters: bool = False,            # post-training floater/needle pruning
     splat_mode: str = "3dgs",                # "3dgs" | "2dgs"
     out_spz: Path | None = None,
+    pose_opt_mask: list[bool] | None = None, # if set, refine poses ONLY for masked (SLERP-recovered) frames
 ) -> dict[str, Any]:
     """Optimize high-res 3DGS or 2DGS using official gsplat CUDA rasterizer."""
     from gsplat import DefaultStrategy, rasterization, rasterization_2dgs
@@ -527,10 +528,13 @@ def train_gsplat_3dgs(
     if n_sh_rest > 0:
         optimizers["shN"] = torch.optim.Adam([params["shN"]], lr=2.5e-3 / 20.0, eps=1e-15)
 
-    # Optional 6-DoF per-camera pose refinement (keeps frame 0 anchored)
+    # Optional 6-DoF per-camera pose refinement (keeps frame 0 anchored; or refines only pose_opt_mask frames)
+    has_masked_pose_opt = bool(pose_opt_mask is not None and any(pose_opt_mask))
+    enable_pose_opt = bool(pose_opt or has_masked_pose_opt)
     pose_rot = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
     pose_trans = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
-    pose_optimizer = torch.optim.Adam([pose_rot, pose_trans], lr=2e-4) if pose_opt else None
+    pose_lr = 5e-4 if has_masked_pose_opt else 2e-4
+    pose_optimizer = torch.optim.Adam([pose_rot, pose_trans], lr=pose_lr) if enable_pose_opt else None
 
     # Optional per-frame affine exposure compensation (absorbs AI-video brightness/WB flicker)
     exp_gain = torch.nn.Parameter(torch.ones((n_views, 3), device=device))
@@ -667,6 +671,7 @@ def train_gsplat_3dgs(
 
         # Decide whether this step trains on a Difix-cleaned novel view (every 4th step after trigger)
         is_difix_step = (difix_imgs is not None and (step % 4 == 3))
+        do_pose_this = False
 
         if is_difix_step:
             d_idx = int(rng.integers(0, difix_views_added))
@@ -694,7 +699,11 @@ def train_gsplat_3dgs(
                 cur_depth_gt = cur_conf_gt = None
 
             vm = viewmats[cam_idx : cam_idx + 1]
-            if pose_opt and step >= 150 and cam_idx > 0:
+            do_pose_this = (
+                (has_masked_pose_opt and pose_opt_mask[cam_idx] and step >= 50)
+                or (pose_opt and (not has_masked_pose_opt) and step >= 150 and cam_idx > 0)
+            )
+            if do_pose_this:
                 dR = _so3_exp(pose_rot[cam_idx : cam_idx + 1])
                 dt = pose_trans[cam_idx : cam_idx + 1] * scene_scale
                 delta = torch.eye(4, device=device).unsqueeze(0).clone()
@@ -815,7 +824,7 @@ def train_gsplat_3dgs(
 
         for opt in optimizers.values():
             opt.step()
-        if pose_optimizer is not None and (not is_difix_step) and step >= 150 and cam_idx > 0:
+        if pose_optimizer is not None and (not is_difix_step) and do_pose_this:
             pose_optimizer.step()
         if exp_optimizer is not None and (not is_difix_step) and cam_idx > 0:
             exp_optimizer.step()
@@ -845,7 +854,7 @@ def train_gsplat_3dgs(
         colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
         for i in range(n_views):
             vm = viewmats[i : i + 1]
-            if pose_opt and i > 0:
+            if (has_masked_pose_opt and pose_opt_mask[i]) or (pose_opt and (not has_masked_pose_opt) and i > 0):
                 dR = _so3_exp(pose_rot[i : i + 1])
                 dt = pose_trans[i : i + 1] * scene_scale
                 delta = torch.eye(4, device=device).unsqueeze(0).clone()
@@ -1044,6 +1053,7 @@ def reconstruct_video_to_3dgs(
     pb = pose_backend.lower()
     extra_pose_stats: dict[str, Any] = {"pose_backend": pb}
     depth_maps = conf_maps = None
+    pose_opt_mask = None
 
     if pb == "colmap":
         import pose_backends
@@ -1056,6 +1066,7 @@ def reconstruct_video_to_3dgs(
         init_rgb = cres["init_rgb"]
         init_radii = cres["init_radii"]
         pose_sec = cres["pose_sec"]
+        pose_opt_mask = cres.get("pose_opt_mask")
         extra_pose_stats.update(cres["extra_stats"])
         depth_median = float(np.median(np.linalg.norm(init_pts, axis=1)))
     elif pb == "vggt":
@@ -1138,6 +1149,7 @@ def reconstruct_video_to_3dgs(
         prune_floaters=prune_floaters,
         splat_mode=splat_mode,
         out_spz=out_spz,
+        pose_opt_mask=pose_opt_mask,
     )
 
     cam_meta = export_cameras_json(
