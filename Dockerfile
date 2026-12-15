@@ -81,6 +81,21 @@ RUN /opt/conda/bin/python -m venv --system-site-packages /opt/venv-sharp \
 RUN /opt/venv-v2/bin/python -c "import sys, importlib.metadata; sys.path[:0]=['/app/vendor/GeoCalib','/app/vendor/Depth-Anything-3/src']; import torch, torchvision, cv2, kornia, timm, transformers, gsplat, plyfile; from transformers import Sam2Model, Sam2Processor; from geocalib import GeoCalib; from depth_anything_3.cfg import load_config; print('venv-v2 OK:', torch.__version__, importlib.metadata.version('torch'), transformers.__version__, 'gsplat:', gsplat.__version__)" \
     && /opt/venv-sharp/bin/python -c "import sys, importlib.metadata; sys.path.insert(0,'/app/vendor/Difix3D/src'); import torch, diffusers, transformers, peft, sharp; from pipeline_difix import DifixPipeline; from sharp.models import PredictorParams, create_predictor; from sharp.utils import io as sharp_io; from sharp.utils.gaussians import save_ply, unproject_gaussians; print('venv-sharp OK:', torch.__version__, importlib.metadata.version('torch'), diffusers.__version__, transformers.__version__)"
 
+# 4b. Add AnySplat (feed-forward multi-view 3DGS) as a cached layer AFTER gsplat compile
+RUN git clone --depth 1 https://github.com/InternRobotics/AnySplat.git /app/vendor/AnySplat \
+    && rm -rf /app/vendor/AnySplat/.git \
+    && /opt/venv-v2/bin/pip install --no-cache-dir \
+        "dacite>=1.8.0" \
+        "jaxtyping>=0.2.28" \
+        "beartype>=0.18.0" \
+        "e3nn>=0.5.1" \
+        "scikit-image>=0.22.0" \
+        "colorspacious>=1.1.2" \
+        "colorama>=0.4.6" \
+        "tabulate>=0.9.0" \
+        "hydra-core>=1.3.2" \
+        "lpips>=0.1.4"
+
 # 5. Copy worker code
 COPY algorithms/ /app/algorithms/
 COPY worker_v2.py worker_sharp_difix.py handler.py /app/

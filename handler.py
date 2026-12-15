@@ -169,6 +169,12 @@ def handler(job):
         res["gpu"] = gpu_info()
         return res
 
+    if action == "anysplat":
+        res = forward_json(V2_URL, "/anysplat", inp, timeout=600)
+        res["action"] = "anysplat"
+        res["gpu"] = gpu_info()
+        return res
+
     if action == "sharp":
         res = forward_json(SHARP_URL, "/sharp", inp)
         res["action"] = "sharp"

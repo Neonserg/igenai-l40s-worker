@@ -260,6 +260,65 @@ class Handler(BaseHTTPRequestHandler):
                 self._send(200, resp)
                 return
 
+            if self.path == "/anysplat":
+                import anysplat_pipeline as asp
+
+                max_gaussians = int(body.get("max_gaussians", 450_000))
+                min_opacity = float(body.get("min_opacity", 0.01))
+                model_id = body.get("model_id", "lhjiang/anysplat")
+                return_splat = bool(body.get("return_splat", True))
+
+                with LOCK:
+                    t_req = time.perf_counter()
+                    if DEV == "cuda":
+                        torch.cuda.reset_peak_memory_stats()
+
+                    with tempfile.TemporaryDirectory(prefix="anysplat_") as tmp:
+                        tmp_dir = Path(tmp)
+                        fdir = tmp_dir / "frames"
+                        fdir.mkdir(parents=True, exist_ok=True)
+                        if not body.get("frames_b64"):
+                            self._send(400, {"ok": False, "error": "Provide frames_b64 list"})
+                            return
+                        frame_paths = []
+                        for idx, fb64 in enumerate(body["frames_b64"]):
+                            fp = fdir / f"frame_{idx:03d}.jpg"
+                            fp.write_bytes(base64.b64decode(fb64))
+                            frame_paths.append(fp)
+
+                        res = asp.run_anysplat_from_frames(
+                            frame_paths=frame_paths,
+                            work_dir=tmp_dir / "work",
+                            max_gaussians=max_gaussians,
+                            min_opacity=min_opacity,
+                            model_id=model_id,
+                        )
+                        peak_vram_gb = (
+                            round(torch.cuda.max_memory_allocated() / 1e9, 3)
+                            if DEV == "cuda"
+                            else 0.0
+                        )
+                        resp = {
+                            "ok": True,
+                            "wall_s": round(time.perf_counter() - t_req, 2),
+                            "stats": res["stats"],
+                            "cameras": res["cameras"],
+                            "peak_vram_gb": peak_vram_gb,
+                            "vram": get_vram_gb(),
+                        }
+                        if return_splat:
+                            raw = Path(res["splat_path"]).read_bytes()
+                            gz = gzip.compress(raw, compresslevel=6)
+                            resp["splat_bytes"] = len(raw)
+                            resp["splat_gzip_bytes"] = len(gz)
+                            resp["splat_gzip_b64"] = base64.b64encode(gz).decode("ascii")
+
+                    if DEV == "cuda":
+                        torch.cuda.empty_cache()
+
+                self._send(200, resp)
+                return
+
             if self.path == "/pano_gsplat_render_novel":
                 import pano_gsplat_refine as pgr
                 work_dir = Path(body["work_dir"])
