@@ -336,6 +336,57 @@ def save_standard_3dgs_splat(
     return len(xyz)
 
 
+def _call_difix_batch(
+    difix_url: str,
+    rendered_imgs: list[np.ndarray],
+    ref_imgs: list[np.ndarray],
+    timestep: int = 199,
+) -> list[np.ndarray] | None:
+    """Call sibling local Difix3D+ daemon to clean novel shifted views in one batch."""
+    import base64
+    import io
+    import urllib.request
+
+    def _enc(arr_u8: np.ndarray) -> str:
+        buf = io.BytesIO()
+        Image.fromarray(arr_u8).save(buf, format="JPEG", quality=93)
+        return base64.b64encode(buf.getvalue()).decode("ascii")
+
+    items = []
+    for i, (img, ref) in enumerate(zip(rendered_imgs, ref_imgs)):
+        items.append({
+            "id": f"novel_{i}",
+            "image_b64": _enc(img),
+            "ref_image_b64": _enc(ref),
+        })
+
+    payload = json.dumps({
+        "items": items,
+        "prompt": "remove degradation",
+        "timestep": timestep,
+        "format": "JPEG",
+        "quality": 93,
+        "return_images": True,
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        difix_url,
+        data=payload,
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=180) as resp:
+        data = json.loads(resp.read().decode("utf-8"))
+    if not data.get("ok") or not data.get("results"):
+        return None
+    out_imgs = []
+    for rec in data["results"]:
+        raw = base64.b64decode(rec["image_b64"])
+        im = Image.open(io.BytesIO(raw)).convert("RGB")
+        out_imgs.append(np.asarray(im, dtype=np.float32) / 255.0)
+    return out_imgs
+
+
 def train_gsplat_3dgs(
     frame_paths: list[Path],
     extrinsics_w2c: np.ndarray,
@@ -350,14 +401,28 @@ def train_gsplat_3dgs(
     pose_opt: bool = True,
     max_gaussians: int = 1_200_000,
     out_splat: Path | None = None,
+    # Quality upgrade options (all backwards-compatible with baseline defaults)
+    strategy_type: str = "default",          # "default" | "mcmc"
+    da3_depth: np.ndarray | None = None,     # [N, da3_h, da3_w]
+    da3_conf: np.ndarray | None = None,      # [N, da3_h, da3_w]
+    depth_reg_weight: float = 0.0,           # e.g. 0.05
+    aniso_reg_weight: float = 0.0,           # e.g. 0.008
+    exposure_opt: bool = False,              # per-frame gain/bias compensation
+    coarse_to_fine: bool = False,            # 960px -> full res (e.g. 1920px)
+    robust_loss: bool = False,               # downweight top 3% dynamic residuals
+    difix_in_loop: bool = False,             # Difix3D+ novel-view distillation
+    difix_url: str = "http://127.0.0.1:8002/difix",
+    difix_num_views: int = 8,
+    prune_floaters: bool = False,            # post-training floater/needle pruning
 ) -> dict[str, Any]:
-    """Optimize high-res 3DGS using official gsplat CUDA rasterizer + DefaultStrategy."""
+    """Optimize high-res 3DGS using official gsplat CUDA rasterizer."""
     from gsplat import DefaultStrategy, rasterization
+    from gsplat.strategy import MCMCStrategy
 
     device = torch.device("cuda")
     n_views = len(frame_paths)
 
-    # Load full-resolution training frames to GPU once (~150MB for 24x 1280x720)
+    # Load full-resolution training frames to GPU once
     gt_imgs = []
     for p in frame_paths:
         arr = np.asarray(Image.open(p).convert("RGB"), dtype=np.float32) / 255.0
@@ -374,6 +439,40 @@ def train_gsplat_3dgs(
     Ks_np[:, 1, 1] *= sy
     Ks_np[:, 1, 2] *= sy
     Ks = torch.from_numpy(Ks_np).to(device)  # [N, 3, 3]
+
+    # Optional coarse-to-fine pyramid (960px -> full res)
+    use_c2f = bool(coarse_to_fine and W > 960)
+    coarse_steps = int(train_steps * 0.35) if use_c2f else 0
+    if use_c2f:
+        W_c = 960
+        H_c = int(round(H * (W_c / float(W))))
+        H_c = max(2, H_c - (H_c % 2))
+        gt_coarse = F.interpolate(
+            gt_stack.permute(0, 3, 1, 2), size=(H_c, W_c), mode="bilinear", align_corners=False
+        ).permute(0, 2, 3, 1).contiguous()
+        Ks_c = Ks.clone()
+        Ks_c[:, 0, 0] *= W_c / float(W)
+        Ks_c[:, 0, 2] *= W_c / float(W)
+        Ks_c[:, 1, 1] *= H_c / float(H)
+        Ks_c[:, 1, 2] *= H_c / float(H)
+    else:
+        W_c, H_c, gt_coarse, Ks_c = W, H, gt_stack, Ks
+
+    # Optional DA3 depth supervision maps (upsampled to fine & coarse resolutions)
+    use_depth_reg = bool(depth_reg_weight > 0.0 and da3_depth is not None and da3_conf is not None)
+    depth_fine = conf_fine = depth_coarse = conf_coarse = None
+    conf_thresh = 0.0
+    if use_depth_reg:
+        d_t = torch.from_numpy(da3_depth.astype(np.float32)).to(device).unsqueeze(1)  # [N,1,dh,dw]
+        c_t = torch.from_numpy(da3_conf.astype(np.float32)).to(device).unsqueeze(1)
+        conf_thresh = float(np.median(da3_conf)) * 0.55
+        depth_fine = F.interpolate(d_t, size=(H, W), mode="bilinear", align_corners=False).squeeze(1)
+        conf_fine = F.interpolate(c_t, size=(H, W), mode="bilinear", align_corners=False).squeeze(1)
+        if use_c2f:
+            depth_coarse = F.interpolate(d_t, size=(H_c, W_c), mode="bilinear", align_corners=False).squeeze(1)
+            conf_coarse = F.interpolate(c_t, size=(H_c, W_c), mode="bilinear", align_corners=False).squeeze(1)
+        else:
+            depth_coarse, conf_coarse = depth_fine, conf_fine
 
     # Build [N, 4, 4] w2c viewmats
     viewmats_np = np.repeat(np.eye(4, dtype=np.float32)[None], n_views, axis=0)
@@ -393,7 +492,6 @@ def train_gsplat_3dgs(
     log_scales = torch.log(torch.from_numpy(init_radii)[:, None].repeat(1, 3).clamp(min=1e-5)).to(device)
     quats = torch.zeros((n_pts, 4), device=device, dtype=torch.float32)
     quats[:, 0] = 1.0
-    # Initial opacity ~0.25 (logit = -1.1)
     opacities = torch.full((n_pts,), -1.1, device=device, dtype=torch.float32)
     sh0 = _rgb_to_sh0(torch.from_numpy(init_rgb).to(device))[:, None, :]  # [N, 1, 3]
     n_sh_rest = (sh_degree + 1) ** 2 - 1
@@ -426,61 +524,177 @@ def train_gsplat_3dgs(
     pose_trans = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
     pose_optimizer = torch.optim.Adam([pose_rot, pose_trans], lr=2e-4) if pose_opt else None
 
-    refine_stop = int(train_steps * 0.72)
-    strategy = DefaultStrategy(
-        prune_opa=0.008,
-        grow_grad2d=0.0006,  # AbsGS threshold
-        grow_scale3d=0.01,
-        prune_scale3d=0.12,
-        refine_start_iter=250,
-        refine_stop_iter=refine_stop,
-        refine_every=120,
-        reset_every=1200,
-        pause_refine_after_reset=n_views * 2,
-        absgrad=True,
-        verbose=False,
-    )
-    strategy.check_sanity(params, optimizers)
-    strategy_state = strategy.initialize_state(scene_scale=scene_scale)
+    # Optional per-frame affine exposure compensation (absorbs AI-video brightness/WB flicker)
+    exp_gain = torch.nn.Parameter(torch.ones((n_views, 3), device=device))
+    exp_bias = torch.nn.Parameter(torch.zeros((n_views, 3), device=device))
+    exp_optimizer = torch.optim.Adam([exp_gain, exp_bias], lr=1e-3) if exposure_opt else None
+
+    refine_stop = int(train_steps * 0.78)
+    use_mcmc = (strategy_type.lower() == "mcmc")
+    if use_mcmc:
+        strategy = MCMCStrategy(
+            cap_max=max_gaussians,
+            noise_lr=5e5,
+            refine_start_iter=250,
+            refine_stop_iter=refine_stop,
+            refine_every=100,
+            min_opacity=0.005,
+            verbose=False,
+        )
+        strategy.check_sanity(params, optimizers)
+        strategy_state = strategy.initialize_state()
+    else:
+        strategy = DefaultStrategy(
+            prune_opa=0.008,
+            grow_grad2d=0.0006,
+            grow_scale3d=0.01,
+            prune_scale3d=0.12,
+            refine_start_iter=250,
+            refine_stop_iter=refine_stop,
+            refine_every=120,
+            reset_every=1200,
+            pause_refine_after_reset=n_views * 2,
+            absgrad=True,
+            verbose=False,
+        )
+        strategy.check_sanity(params, optimizers)
+        strategy_state = strategy.initialize_state(scene_scale=scene_scale)
 
     ssim_win = _gaussian_window(11, 1.5, 3, device)
     rng = np.random.default_rng(1234)
     order = rng.permutation(n_views)
     cursor = 0
 
+    # Difix3D+-in-the-loop state
+    difix_trigger_step = int(train_steps * 0.60) if difix_in_loop else -1
+    difix_imgs = None
+    difix_vms = None
+    difix_Ks = None
+    difix_W, difix_H = W_c, H_c
+    difix_sec = 0.0
+    difix_views_added = 0
+
     t_start = time.perf_counter()
     last_psnr = 0.0
 
     for step in range(train_steps):
-        if cursor >= n_views:
-            order = rng.permutation(n_views)
-            cursor = 0
-        cam_idx = int(order[cursor])
-        cursor += 1
+        # --- Difix3D+-in-the-loop distillation trigger ---
+        if difix_in_loop and step == difix_trigger_step:
+            t_dfx = time.perf_counter()
+            try:
+                with torch.no_grad():
+                    colors_d = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
+                    n_nov = min(difix_num_views, max(2, n_views - 1))
+                    base_idxs = np.linspace(0, n_views - 2, n_nov, dtype=int)
+                    nov_vms = []
+                    nov_Ks = []
+                    nov_renders_u8 = []
+                    nov_refs_u8 = []
+                    for k_i, bi in enumerate(base_idxs):
+                        # Refined pose of base view
+                        vm_b = viewmats[bi : bi + 1]
+                        if pose_opt and bi > 0:
+                            dR = _so3_exp(pose_rot[bi : bi + 1])
+                            dt = pose_trans[bi : bi + 1] * scene_scale
+                            delta = torch.eye(4, device=device).unsqueeze(0).clone()
+                            delta[:, :3, :3] = dR
+                            delta[:, :3, 3] = dt
+                            vm_b = delta @ vm_b
+                        c2w_b = torch.linalg.inv(vm_b[0])
+                        # Slight lateral/vertical shift to expose holes & needles
+                        shift_sign = 1.0 if (k_i % 2 == 0) else -1.0
+                        shift_vec = c2w_b[:3, 0] * (shift_sign * 0.06 * scene_scale) + c2w_b[:3, 1] * (-0.03 * scene_scale)
+                        c2w_nov = c2w_b.clone()
+                        c2w_nov[:3, 3] = c2w_nov[:3, 3] + shift_vec
+                        vm_nov = torch.linalg.inv(c2w_nov).unsqueeze(0)
+                        K_nov = Ks_c[bi : bi + 1]
+
+                        r_nov, _, _ = rasterization(
+                            means=params["means"],
+                            quats=F.normalize(params["quats"], dim=-1),
+                            scales=torch.exp(params["scales"].clamp(max=2.0)),
+                            opacities=torch.sigmoid(params["opacities"]),
+                            colors=colors_d,
+                            viewmats=vm_nov,
+                            Ks=K_nov,
+                            width=difix_W,
+                            height=difix_H,
+                            sh_degree=min(sh_degree, step // 600),
+                            packed=False,
+                            render_mode="RGB",
+                        )
+                        r_u8 = (r_nov[0].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                        ref_u8 = (gt_coarse[bi].clamp(0.0, 1.0).cpu().numpy() * 255.0).astype(np.uint8)
+                        nov_vms.append(vm_nov[0])
+                        nov_Ks.append(K_nov[0])
+                        nov_renders_u8.append(r_u8)
+                        nov_refs_u8.append(ref_u8)
+
+                cleaned = _call_difix_batch(difix_url, nov_renders_u8, nov_refs_u8, timestep=199)
+                if cleaned:
+                    difix_imgs = torch.stack([torch.from_numpy(a) for a in cleaned], dim=0).to(device)
+                    difix_vms = torch.stack(nov_vms, dim=0).to(device)
+                    difix_Ks = torch.stack(nov_Ks, dim=0).to(device)
+                    difix_views_added = len(cleaned)
+                    difix_sec = time.perf_counter() - t_dfx
+                    print(f"[Difix-in-loop] Cleaned {difix_views_added} novel views in {difix_sec:.2f}s", flush=True)
+            except Exception as e:
+                difix_sec = time.perf_counter() - t_dfx
+                print(f"[Difix-in-loop] Skipped due to error ({difix_sec:.2f}s): {e}", flush=True)
 
         # Exponential LR decay on means
         frac = step / max(1, train_steps - 1)
         lr_m = lr_means_init * ((lr_means_final / lr_means_init) ** frac)
         optimizers["means"].param_groups[0]["lr"] = lr_m
 
-        # Ramp SH degree gradually
         active_sh = min(sh_degree, step // 600)
 
         for opt in optimizers.values():
             opt.zero_grad(set_to_none=True)
         if pose_optimizer is not None:
             pose_optimizer.zero_grad(set_to_none=True)
+        if exp_optimizer is not None:
+            exp_optimizer.zero_grad(set_to_none=True)
 
-        vm = viewmats[cam_idx : cam_idx + 1]
-        if pose_opt and step >= 150 and cam_idx > 0:
-            dR = _so3_exp(pose_rot[cam_idx : cam_idx + 1])  # [1, 3, 3]
-            dt = pose_trans[cam_idx : cam_idx + 1] * scene_scale  # [1, 3]
-            delta = torch.eye(4, device=device).unsqueeze(0).clone()
-            delta[:, :3, :3] = dR
-            delta[:, :3, 3] = dt
-            vm = delta @ vm
+        # Decide whether this step trains on a Difix-cleaned novel view (every 4th step after trigger)
+        is_difix_step = (difix_imgs is not None and (step % 4 == 3))
+
+        if is_difix_step:
+            d_idx = int(rng.integers(0, difix_views_added))
+            vm = difix_vms[d_idx : d_idx + 1]
+            cur_K = difix_Ks[d_idx : d_idx + 1]
+            cur_W, cur_H = difix_W, difix_H
+            gt_rgb = difix_imgs[d_idx]
+            cur_depth_gt = cur_conf_gt = None
+            cam_idx = -1
+        else:
+            if cursor >= n_views:
+                order = rng.permutation(n_views)
+                cursor = 0
+            cam_idx = int(order[cursor])
+            cursor += 1
+
+            is_coarse = (step < coarse_steps)
+            cur_W, cur_H = (W_c, H_c) if is_coarse else (W, H)
+            cur_K = (Ks_c if is_coarse else Ks)[cam_idx : cam_idx + 1]
+            gt_rgb = (gt_coarse if is_coarse else gt_stack)[cam_idx]
+            if use_depth_reg:
+                cur_depth_gt = (depth_coarse if is_coarse else depth_fine)[cam_idx]
+                cur_conf_gt = (conf_coarse if is_coarse else conf_fine)[cam_idx]
+            else:
+                cur_depth_gt = cur_conf_gt = None
+
+            vm = viewmats[cam_idx : cam_idx + 1]
+            if pose_opt and step >= 150 and cam_idx > 0:
+                dR = _so3_exp(pose_rot[cam_idx : cam_idx + 1])
+                dt = pose_trans[cam_idx : cam_idx + 1] * scene_scale
+                delta = torch.eye(4, device=device).unsqueeze(0).clone()
+                delta[:, :3, :3] = dR
+                delta[:, :3, 3] = dt
+                vm = delta @ vm
 
         colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
+        r_mode = "RGB+ED" if (cur_depth_gt is not None) else "RGB"
         renders, alphas, info = rasterization(
             means=params["means"],
             quats=F.normalize(params["quats"], dim=-1),
@@ -488,48 +702,94 @@ def train_gsplat_3dgs(
             opacities=torch.sigmoid(params["opacities"]),
             colors=colors,
             viewmats=vm,
-            Ks=Ks[cam_idx : cam_idx + 1],
-            width=W,
-            height=H,
+            Ks=cur_K,
+            width=cur_W,
+            height=cur_H,
             sh_degree=active_sh,
-            absgrad=True,
+            absgrad=(not use_mcmc),
             packed=False,
-            render_mode="RGB",
+            render_mode=r_mode,
         )
 
-        # Keep Gaussian count bounded
-        allow_densify = len(params["means"]) < max_gaussians
+        allow_densify = (not is_difix_step) and (use_mcmc or len(params["means"]) < max_gaussians)
         if allow_densify:
             strategy.step_pre_backward(params, optimizers, strategy_state, step, info)
 
-        pred_rgb = renders[0].clamp(0.0, 1.0)  # [H, W, 3]
-        gt_rgb = gt_stack[cam_idx]  # [H, W, 3]
+        pred_rgb = renders[0, :, :, :3].clamp(0.0, 1.0)
+        if exposure_opt and (not is_difix_step) and cam_idx > 0:
+            pred_rgb_loss = (pred_rgb * exp_gain[cam_idx] + exp_bias[cam_idx]).clamp(0.0, 1.0)
+        else:
+            pred_rgb_loss = pred_rgb
 
-        l1 = F.l1_loss(pred_rgb, gt_rgb)
+        if robust_loss and (not is_difix_step) and step >= 600:
+            err_pix = (pred_rgb_loss - gt_rgb).abs().mean(dim=-1)
+            thr = torch.quantile(err_pix.detach().reshape(-1), 0.97).clamp(min=0.06)
+            w_pix = torch.where(err_pix.detach() > thr, 0.25, 1.0)
+            l1 = (err_pix * w_pix).mean()
+        else:
+            l1 = F.l1_loss(pred_rgb_loss, gt_rgb)
+
         l_ssim = ssim_loss(
-            pred_rgb.permute(2, 0, 1).unsqueeze(0),
+            pred_rgb_loss.permute(2, 0, 1).unsqueeze(0),
             gt_rgb.permute(2, 0, 1).unsqueeze(0),
             ssim_win,
         )
-        # Mild scale regularization prevents giant spiky floater splats
-        scale_reg = 0.002 * torch.exp(params["scales"]).mean()
-        loss = 0.8 * l1 + 0.2 * l_ssim + scale_reg
+        photo_loss = 0.8 * l1 + 0.2 * l_ssim
+        if is_difix_step:
+            loss = 0.35 * photo_loss
+        else:
+            loss = photo_loss
+
+            # DA3 depth regularization (suppresses air floaters)
+            if cur_depth_gt is not None:
+                pred_d = renders[0, :, :, 3]
+                valid = (cur_depth_gt > 0.05) & (pred_d > 0.05) & (cur_conf_gt > conf_thresh)
+                if valid.sum() > 100:
+                    inv_p = 1.0 / (pred_d[valid] + 0.1)
+                    inv_g = 1.0 / (cur_depth_gt[valid] + 0.1)
+                    d_decay = 1.0 - 0.75 * frac
+                    loss = loss + (depth_reg_weight * d_decay) * F.smooth_l1_loss(inv_p, inv_g)
+
+            sc_lin = torch.exp(params["scales"].clamp(max=2.0))
+            if use_mcmc:
+                # Standard MCMC regularizers
+                loss = loss + 0.005 * torch.sigmoid(params["opacities"]).mean()
+                loss = loss + 0.005 * sc_lin.mean()
+            else:
+                loss = loss + 0.002 * sc_lin.mean()
+
+            if aniso_reg_weight > 0.0:
+                s_max = sc_lin.max(dim=-1).values
+                s_min = sc_lin.min(dim=-1).values.clamp(min=1e-5)
+                loss = loss + aniso_reg_weight * (
+                    F.relu(s_max / s_min - 8.0).mean()
+                    + F.relu(s_max - 0.10 * scene_scale).mean()
+                )
+
+            if exposure_opt and cam_idx > 0:
+                loss = loss + 0.02 * ((exp_gain - 1.0) ** 2 + exp_bias ** 2).mean()
+
         loss.backward()
 
         for opt in optimizers.values():
             opt.step()
-        if pose_optimizer is not None and step >= 150 and cam_idx > 0:
+        if pose_optimizer is not None and (not is_difix_step) and step >= 150 and cam_idx > 0:
             pose_optimizer.step()
+        if exp_optimizer is not None and (not is_difix_step) and cam_idx > 0:
+            exp_optimizer.step()
 
         if allow_densify:
-            strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=False)
+            if use_mcmc:
+                strategy.step_post_backward(params, optimizers, strategy_state, step, info, lr=lr_m)
+            else:
+                strategy.step_post_backward(params, optimizers, strategy_state, step, info, packed=False)
 
         if step % 250 == 0 or step == train_steps - 1:
             with torch.no_grad():
-                mse = F.mse_loss(pred_rgb, gt_rgb).item()
+                mse = F.mse_loss(pred_rgb_loss, gt_rgb).item()
                 last_psnr = -10.0 * math.log10(max(mse, 1e-10))
             print(
-                f"[gsplat] step {step:4d}/{train_steps} | loss={loss.item():.4f} | "
+                f"[gsplat] step {step:4d}/{train_steps} ({cur_W}x{cur_H}) | loss={loss.item():.4f} | "
                 f"PSNR={last_psnr:.2f} dB | GS={len(params['means']):,}",
                 flush=True,
             )
@@ -537,7 +797,7 @@ def train_gsplat_3dgs(
     torch.cuda.synchronize()
     train_sec = time.perf_counter() - t_start
 
-    # Compute mean PSNR across all training views
+    # Compute mean PSNR across all training views at full resolution
     psnrs = []
     with torch.no_grad():
         colors = torch.cat([params["sh0"], params["shN"]], dim=1) if n_sh_rest > 0 else params["sh0"]
@@ -568,9 +828,28 @@ def train_gsplat_3dgs(
             psnrs.append(-10.0 * math.log10(max(mse, 1e-10)))
 
     mean_psnr = float(np.mean(psnrs))
-    # Final opacity prune of invisible splats (<0.005)
+    # Final pruning: invisible + optional floater/needle/near-lens pruning
     with torch.no_grad():
-        keep = torch.sigmoid(params["opacities"]) > 0.005
+        opa = torch.sigmoid(params["opacities"])
+        if prune_floaters:
+            sc_lin = torch.exp(params["scales"].clamp(max=2.0))
+            s_max = sc_lin.max(dim=-1).values
+            s_min = sc_lin.min(dim=-1).values.clamp(min=1e-5)
+            aspect = s_max / s_min
+            # Distance to nearest camera center
+            dists = torch.cdist(params["means"], cam_centers)  # [N, V]
+            min_cam_d = dists.min(dim=-1).values
+            keep = (
+                (opa > 0.012)
+                & (s_max < 0.18 * scene_scale)
+                & ~((aspect > 18.0) & (opa < 0.15))
+                & (min_cam_d > 0.03 * scene_scale)
+            )
+            pruned_count = int((~keep).sum().item())
+        else:
+            keep = opa > 0.005
+            pruned_count = int((~keep).sum().item())
+
         n_saved = save_standard_3dgs_ply(
             params["means"][keep],
             params["scales"][keep],
@@ -592,9 +871,13 @@ def train_gsplat_3dgs(
 
     stats = {
         "num_gaussians": n_saved,
+        "pruned_gaussians": pruned_count,
         "mean_psnr_db": round(mean_psnr, 2),
         "train_sec": round(train_sec, 2),
+        "difix_sec": round(difix_sec, 2),
+        "difix_views": difix_views_added,
         "resolution": [W, H],
+        "strategy": strategy_type,
         "ply_mb": round(out_ply.stat().st_size / 1e6, 2),
     }
     if out_splat is not None and out_splat.exists():
@@ -649,6 +932,16 @@ def reconstruct_video_to_3dgs(
     max_gaussians: int = 450_000,
     pre_extracted_frames: list[Path] | None = None,
     export_splat: bool = True,
+    strategy_type: str = "default",
+    depth_reg_weight: float = 0.0,
+    aniso_reg_weight: float = 0.0,
+    exposure_opt: bool = False,
+    coarse_to_fine: bool = False,
+    robust_loss: bool = False,
+    difix_in_loop: bool = False,
+    difix_url: str = "http://127.0.0.1:8002/difix",
+    difix_num_views: int = 8,
+    prune_floaters: bool = False,
 ) -> dict[str, Any]:
     """Full video -> crisp multi-view 3DGS .ply/.splat + cameras.json."""
     t_total = time.perf_counter()
@@ -701,6 +994,18 @@ def reconstruct_video_to_3dgs(
         pose_opt=pose_opt,
         max_gaussians=max_gaussians,
         out_splat=out_splat,
+        strategy_type=strategy_type,
+        da3_depth=pred.depth,
+        da3_conf=pred.conf,
+        depth_reg_weight=depth_reg_weight,
+        aniso_reg_weight=aniso_reg_weight,
+        exposure_opt=exposure_opt,
+        coarse_to_fine=coarse_to_fine,
+        robust_loss=robust_loss,
+        difix_in_loop=difix_in_loop,
+        difix_url=difix_url,
+        difix_num_views=difix_num_views,
+        prune_floaters=prune_floaters,
     )
 
     cam_meta = export_cameras_json(

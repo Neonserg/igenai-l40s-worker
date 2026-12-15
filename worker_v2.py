@@ -142,16 +142,29 @@ class Handler(BaseHTTPRequestHandler):
             if self.path == "/video_3dgs":
                 import video_3dgs_pipeline as v3d
 
+                quality_mode = str(body.get("quality_mode", "baseline")).lower()
+                is_enh = (quality_mode == "enhanced")
+
                 num_frames = int(body.get("num_frames", 24))
-                max_width = int(body.get("max_width", 1280))
-                train_steps = int(body.get("train_steps", 2500))
-                sh_degree = int(body.get("sh_degree", 0))
+                max_width = int(body.get("max_width", 1920 if is_enh else 1280))
+                train_steps = int(body.get("train_steps", 3000 if is_enh else 2500))
+                sh_degree = int(body.get("sh_degree", 1 if is_enh else 0))
                 pose_opt = bool(body.get("pose_opt", True))
                 da3_model = body.get("da3_model", "depth-anything/DA3-LARGE-1.1")
                 da3_res = int(body.get("da3_res", 504))
-                max_gaussians = int(body.get("max_gaussians", 450_000))
+                max_gaussians = int(body.get("max_gaussians", 450_000 if is_enh else 400_000))
                 return_format = str(body.get("return_format", "splat")).lower()
                 upload_url = body.get("upload_url")
+
+                strategy_type = str(body.get("strategy_type", "mcmc" if is_enh else "default"))
+                depth_reg_weight = float(body.get("depth_reg_weight", 0.05 if is_enh else 0.0))
+                aniso_reg_weight = float(body.get("aniso_reg_weight", 0.008 if is_enh else 0.0))
+                exposure_opt = bool(body.get("exposure_opt", is_enh))
+                coarse_to_fine = bool(body.get("coarse_to_fine", is_enh))
+                robust_loss = bool(body.get("robust_loss", is_enh))
+                difix_in_loop = bool(body.get("difix_in_loop", is_enh))
+                difix_num_views = int(body.get("difix_num_views", 8))
+                prune_floaters = bool(body.get("prune_floaters", is_enh))
 
                 with LOCK:
                     t_req = time.perf_counter()
@@ -191,6 +204,15 @@ class Handler(BaseHTTPRequestHandler):
                             max_gaussians=max_gaussians,
                             pre_extracted_frames=pre_frames,
                             export_splat=(return_format == "splat"),
+                            strategy_type=strategy_type,
+                            depth_reg_weight=depth_reg_weight,
+                            aniso_reg_weight=aniso_reg_weight,
+                            exposure_opt=exposure_opt,
+                            coarse_to_fine=coarse_to_fine,
+                            robust_loss=robust_loss,
+                            difix_in_loop=difix_in_loop,
+                            difix_num_views=difix_num_views,
+                            prune_floaters=prune_floaters,
                         )
 
                         peak_vram_gb = (
